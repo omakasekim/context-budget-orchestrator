@@ -4,7 +4,7 @@
 
 # context-budget-orchestrator
 
-[![Version 3.4](https://img.shields.io/badge/Version-3.4%20Universal-06B6D4?style=for-the-badge)](scripts/budget_engine.py)
+[![Version 3.5](https://img.shields.io/badge/Version-3.5%20Universal-06B6D4?style=for-the-badge)](scripts/budget_engine.py)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20Stdlib%20Only-3B82F6?style=for-the-badge)](scripts/budget_engine.py)
 [![Multi-Harness](https://img.shields.io/badge/Harnesses-Claude%20%7C%20Gemini%20%7C%20Codex%20%7C%20Copilot%20%7C%20OpenClaw%20%7C%20OpenCode%20%7C%20DeepSeek%20%7C%20Grok-10B981?style=for-the-badge)](references/HOOKS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge)](LICENSE)
@@ -24,6 +24,15 @@ Most GitHub orchestrator skills either bloat your system prompt with 600+ lines 
 7. **Built-In Defensive Security & Code Audit Engine (`audit`)** — Modular zero-dependency static scanner across **30 CWE vulnerability & misconfiguration classes** + custom JSON rules (`--rules-file`), **OpenAPI contract security audit** (`openapi`), **natural-language scope** (`--scope-nl`), **SHA-256 finding deduplication**, **baseline diffing & `--retest-new` regression gate**, **compliance crosswalk** (OWASP Top 10:2021, PCI-DSS v4.0, SOC 2 CC, ISO 27001:2022), **7-Question Triage Gate**, **secret/PII redaction**, and **6 export formats** (`json`, `sarif`, `html`, `junit`, `csv`, `md`).
 8. **Ground-Truth Agent Verification & Referee Kernel (`verify`)** — Never trust an agent's self-reported "done": adjudicates claims from real git ancestry (`shipped` — exit `0` `SHIPPED` / exit `1` `NOT_SHIPPED`), catches hollow `assert True` tests, skipped assertions & doc-only code claims (`commit-audit`), detects silent spin/oscillation loops from real workspace deltas (`liveness` — `MOVING` vs `STALLED`), arbitrates multi-agent file & shipped-dependency locks (`arbitrate` — `GRANTED` vs `REFUSED`), and queues unresolved blockers for humans (`escalate`).
 9. **Automatic Interactive Checkbox Feature Selector (`configure`)** — Launches automatically on interactive install and on first prompt in any workspace so users can choose exactly which modules to enable using **`↑`/`↓` arrow keys** (or `j`/`k`), **`Space`** to toggle `[✓]`/`[ ]`, **`a`/`n`/`d`** (all/none/defaults), and **`Enter`** to confirm (`q`/`Esc` cancel), with built-in presets (`minimal`, `standard`, `security`, `full`) and an automatic multi-select schema fallback for chat-based CLIs without raw TTY.
+
+## What is New in 3.5.0
+
+- `inspect-session` and the hook adapter stream JSONL transcripts line by line and only run the whole-file token estimate when a transcript has no structured records. On a 56 MB Claude Code transcript the `PreToolUse` hook went from 1.38 s and 786 MB RSS to 0.23 s and 38 MB, same reported usage.
+- Claude Code tool results (which arrive inside `user` messages) now count as tool output, so the noisy-tool-output alert can fire. Before, tool output always read 0%.
+- Edit-thrash detection counts edit tools (`Edit`, `Write`, `MultiEdit`, `replace`, `write_file`, `apply_patch`, ...), not every tool call that names a file, so reading a file four times no longer triggers it.
+- Image blocks are charged a fixed 1,600-token estimate instead of the size of their base64 data, and thinking-block signatures are no longer counted as text.
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Supported Harnesses & Models
 

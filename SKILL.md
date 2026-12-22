@@ -9,7 +9,7 @@ description: >
 license: MIT
 ---
 
-# Context Budget Orchestrator (v3.4 Universal)
+# Context Budget Orchestrator (v3.5 Universal)
 
 Manage complex multi-file and multi-hour engineering projects cleanly across **Claude Code, Gemini CLI, Codex CLI, Copilot CLI, OpenClaw, OpenCode, DeepSeek Harness (`dsh`), and Grok CLI** without context degradation, edit collisions, or linear handoff bloat.
 

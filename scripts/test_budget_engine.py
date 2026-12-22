@@ -661,6 +661,66 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
                 cancelled = feature_selector.run_interactive_tui(initial)
         self.assertIsNone(cancelled)
 
+    def _claude_transcript(self, records: list) -> Path:
+        path = self.workspace / "claude_session.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _tool_use(name: str, file_path: str, idx: int) -> dict:
+        return {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": f"t{idx}", "name": name, "input": {"file_path": file_path}}],
+            },
+        }
+
+    def test_11_claude_tool_results_count_as_tool_output(self) -> None:
+        big_log = "build step ok\n" * 400
+        records = [
+            {"type": "user", "message": {"role": "user", "content": "run the build"}},
+            self._tool_use("Bash", "", 0),
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t0", "content": big_log}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": big_log}]}]}},
+        ]
+        info = budget_engine.analyze_transcript(self._claude_transcript(records))
+        bd = info["breakdown"]
+        self.assertGreater(bd["tool_output"], 0)
+        self.assertGreater(bd["tool_output"], bd["user"] * 10)
+        self.assertTrue(any("Noisy tool outputs" in a for a in info["rot_alerts"]))
+
+    def test_12_edit_thrash_counts_edits_not_reads(self) -> None:
+        reads = [self._tool_use("Read", "/repo/notes.md", i) for i in range(6)]
+        info = budget_engine.analyze_transcript(self._claude_transcript(reads))
+        self.assertFalse(any("thrash" in a for a in info["rot_alerts"]), info["rot_alerts"])
+
+        edits = [self._tool_use("Edit", "/repo/app.py", i) for i in range(4)]
+        info = budget_engine.analyze_transcript(self._claude_transcript(reads + edits))
+        thrash = [a for a in info["rot_alerts"] if "thrash" in a]
+        self.assertEqual(len(thrash), 1)
+        self.assertIn("/repo/app.py (4x)", thrash[0])
+        self.assertNotIn("notes.md", thrash[0])
+
+        # OpenAI-style tool_calls with JSON-string arguments are recognized too.
+        openai = [
+            {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "out.txt", "content": "x"})}}]}
+            for _ in range(4)
+        ]
+        info = budget_engine.analyze_transcript(self._claude_transcript(openai))
+        self.assertTrue(any("out.txt (4x)" in a for a in info["rot_alerts"]), info["rot_alerts"])
+
+    def test_13_image_blocks_use_fixed_estimate_not_base64_size(self) -> None:
+        b64 = "QUJD" * 250000  # ~1 MB of base64
+        records = [{"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t0", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}]}]}}]
+        info = budget_engine.analyze_transcript(self._claude_transcript(records))
+        self.assertEqual(info["breakdown"]["tool_output"], budget_engine.IMAGE_BLOCK_TOKEN_ESTIMATE)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

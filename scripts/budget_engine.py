@@ -30,7 +30,7 @@ try:
 except ImportError:
     tiktoken = None  # type: ignore
 
-ENGINE_VERSION = "3.4.0"
+ENGINE_VERSION = "3.5.0"
 DEFAULT_CONTEXT_LIMIT = 200_000
 SAFE_UTILIZATION_RATIO = 0.68
 YELLOW_UTILIZATION_PCT = 55.0
@@ -358,9 +358,130 @@ def _extract_usage_tokens(obj: Any) -> Optional[int]:
     return None
 
 
+# Tool names that modify a file. Only these count toward edit-thrash
+# detection; reading the same file repeatedly is normal and not thrash.
+EDIT_TOOL_NAMES = frozenset({
+    "edit", "multiedit", "write", "notebookedit",            # Claude Code
+    "replace", "write_file", "edit_file", "create_file",     # Gemini CLI and others
+    "apply_patch", "str_replace", "str_replace_editor",
+    "str_replace_based_edit_tool", "insert",
+})
+_TOOL_PATH_KEYS = ("file_path", "path", "target_file", "notebook_path", "filePath")
+_TOOL_RESULT_BLOCK_TYPES = frozenset({"tool_result", "function_response", "function_call_output"})
+# Base64 image data is not text; a vision block costs roughly a fixed amount
+# of context (about 1,600 tokens for a full-size image) regardless of its bytes.
+IMAGE_BLOCK_TOKEN_ESTIMATE = 1600
+_LEGACY_PATH_RE = re.compile(r'"(?:path|file_path|target_file)"\s*:\s*"([^"]+)"')
+_ERROR_MARKERS = ("traceback", "error:", "failed", "exit code 1")
+
+
+def _iter_tool_calls(node: Any, depth: int = 0):
+    """Yield (name, args) for tool calls nested anywhere in a record (Claude
+    tool_use, Gemini functionCall, OpenAI function/arguments)."""
+    if depth > 8:
+        return
+    if isinstance(node, dict):
+        name = node.get("name")
+        if isinstance(name, str):
+            for key in ("input", "args", "arguments", "parameters"):
+                if key in node:
+                    args = node[key]
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except (json.JSONDecodeError, ValueError):
+                            args = None
+                    if isinstance(args, dict):
+                        yield name, args
+                    break
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                yield from _iter_tool_calls(value, depth + 1)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                yield from _iter_tool_calls(item, depth + 1)
+
+
+def _edited_paths(content: Any) -> List[str]:
+    paths: List[str] = []
+    for name, args in _iter_tool_calls(content):
+        if name.strip().lower() not in EDIT_TOOL_NAMES:
+            continue
+        if str(args.get("command", "")).lower() == "view":
+            continue
+        for key in _TOOL_PATH_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                paths.append(val)
+                break
+    return paths
+
+
+def _block_text(block: Any) -> str:
+    if isinstance(block, str):
+        return block
+    if isinstance(block, dict):
+        btype = block.get("type")
+        if btype == "text" and isinstance(block.get("text"), str):
+            return block["text"]
+        if btype == "thinking" and isinstance(block.get("thinking"), str):
+            return block["thinking"]
+    return json.dumps(block)
+
+
+def _content_tokens(content: Any, model: Optional[str]) -> Tuple[int, str]:
+    """Token estimate and plain text for a message/tool-result content value,
+    with image blocks charged a fixed estimate instead of their base64 size."""
+    if isinstance(content, str):
+        return estimate_text_tokens(content, model=model)[0], content
+    if isinstance(content, list):
+        total = 0
+        parts: List[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image":
+                total += IMAGE_BLOCK_TOKEN_ESTIMATE
+                continue
+            text = _block_text(block)
+            total += estimate_text_tokens(text, model=model)[0]
+            parts.append(text)
+        return total, "\n".join(parts)
+    text = json.dumps(content)
+    return estimate_text_tokens(text, model=model)[0], text
+
+
+def _iter_transcript_records(transcript_path: Path):
+    if transcript_path.suffix.lower() == ".json":
+        try:
+            loaded = json.loads(transcript_path.read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return
+        if isinstance(loaded, list):
+            yield from (x for x in loaded if isinstance(x, dict))
+        elif isinstance(loaded, dict):
+            msgs = loaded.get("messages") or loaded.get("history") or loaded.get("events")
+            if isinstance(msgs, list):
+                yield from (x for x in msgs if isinstance(x, dict))
+            else:
+                yield loaded
+        return
+    # JSONL: stream line by line instead of holding the whole file (and a
+    # stripped copy of every line) in memory.
+    with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            ln = line.strip()
+            if not ln.startswith("{"):
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                yield rec
+
+
 def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Dict[str, Any]:
-    raw = transcript_path.read_text(encoding="utf-8", errors="replace")
-    fallback_tokens, estimator = estimate_text_tokens(raw, model=model)
+    estimator = estimate_text_tokens("calibration", model=model)[1]
 
     breakdown = {"system": 0, "user": 0, "assistant": 0, "tool_output": 0}
     last_reported_usage: Optional[int] = None
@@ -368,30 +489,12 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
     failed_cmd_counts: Dict[str, int] = {}
     parsed_records = 0
 
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    json_records: List[Dict[str, Any]] = []
-    if transcript_path.suffix.lower() == ".json":
-        try:
-            loaded = json.loads(raw)
-            if isinstance(loaded, list):
-                json_records = [x for x in loaded if isinstance(x, dict)]
-            elif isinstance(loaded, dict):
-                msgs = loaded.get("messages") or loaded.get("history") or loaded.get("events")
-                json_records = [x for x in msgs if isinstance(x, dict)] if isinstance(msgs, list) else [loaded]
-        except json.JSONDecodeError:
-            json_records = []
-    else:
-        for ln in lines:
-            if not ln.startswith("{"):
-                continue
-            try:
-                rec = json.loads(ln)
-                if isinstance(rec, dict):
-                    json_records.append(rec)
-            except json.JSONDecodeError:
-                continue
+    def note_tool_output(text: str, is_error: bool) -> None:
+        if is_error or any(err in text.lower() for err in _ERROR_MARKERS):
+            sig = text.splitlines()[0][:80] if text else "tool_error"
+            failed_cmd_counts[sig] = failed_cmd_counts.get(sig, 0) + 1
 
-    for rec in json_records:
+    for rec in _iter_transcript_records(transcript_path):
         parsed_records += 1
         usage_val = _extract_usage_tokens(rec)
         if usage_val is not None:
@@ -400,23 +503,44 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
         msg = rec.get("message") if isinstance(rec.get("message"), dict) else rec
         role = str(msg.get("role") or rec.get("type") or "").lower()
         content = msg.get("content", "")
-        text_blob = content if isinstance(content, str) else json.dumps(content)
-        tok, _ = estimate_text_tokens(text_blob, model=model)
-
-        if "tool" in role or rec.get("type") in ("tool_result", "function_response"):
-            breakdown["tool_output"] += tok
-            if any(err in text_blob.lower() for err in ("traceback", "error:", "failed", "exit code 1")):
-                sig = text_blob.splitlines()[0][:80] if text_blob else "tool_error"
-                failed_cmd_counts[sig] = failed_cmd_counts.get(sig, 0) + 1
-        elif role == "system":
-            breakdown["system"] += tok
+        record_is_tool = "tool" in role or rec.get("type") in ("tool_result", "function_response")
+        if role == "system":
+            bucket = "system"
         elif role in ("assistant", "model"):
-            breakdown["assistant"] += tok
+            bucket = "assistant"
         else:
-            breakdown["user"] += tok
+            bucket = "user"
 
-        for match in re.findall(r'"(?:path|file_path|target_file)"\s*:\s*"([^"]+)"', text_blob):
-            file_edit_counts[match] = file_edit_counts.get(match, 0) + 1
+        if isinstance(content, list) and not record_is_tool:
+            # Structured content (Claude Code and similar): tool results ride
+            # inside user messages, so classify block by block.
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in _TOOL_RESULT_BLOCK_TYPES:
+                    inner = block.get("content", block.get("output", ""))
+                    tok, text = _content_tokens(inner, model)
+                    breakdown["tool_output"] += tok
+                    note_tool_output(text, bool(block.get("is_error")))
+                else:
+                    tok, _ = _content_tokens([block], model)
+                    breakdown[bucket] += tok
+            edited = _edited_paths(content)
+        else:
+            tok, text_blob = _content_tokens(content, model)
+            if record_is_tool:
+                breakdown["tool_output"] += tok
+                note_tool_output(text_blob, False)
+            else:
+                breakdown[bucket] += tok
+            if isinstance(content, str):
+                # Plain-text transcripts carry no tool structure; fall back to
+                # path mentions in the message text.
+                edited = _LEGACY_PATH_RE.findall(content)
+            else:
+                edited = _edited_paths(content)
+        # Tool calls stored beside the content (OpenAI-style "tool_calls").
+        edited.extend(_edited_paths({k: v for k, v in msg.items() if k != "content"}))
+        for fp in edited:
+            file_edit_counts[fp] = file_edit_counts.get(fp, 0) + 1
 
     structured_sum = sum(breakdown.values())
     if last_reported_usage is not None:
@@ -426,7 +550,9 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
         effective_tokens = structured_sum
         telemetry_mode = f"structured_jsonl:{estimator}"
     else:
-        effective_tokens = fallback_tokens
+        # Only unstructured transcripts need the whole-file estimate.
+        raw = transcript_path.read_text(encoding="utf-8", errors="replace")
+        effective_tokens, estimator = estimate_text_tokens(raw, model=model)
         telemetry_mode = f"raw_text:{estimator}"
 
     rot_alerts: List[str] = []
