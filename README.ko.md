@@ -10,10 +10,10 @@
 
 **Claude Code, Gemini CLI, OpenAI Codex CLI, GitHub Copilot CLI, OpenClaw, OpenCode, DeepSeek Harness(`dsh`), xAI Grok CLI** 전반에서 몇 분에서 수 시간까지 이어지는 복잡한 엔지니어링·리서치 프로젝트를 안정적으로 완수하기 위한 **무의존성(Zero-Dependency) 범용 AI 오케스트레이터 스킬**입니다.
 
-## 핵심 기능 6가지 (불필요한 비대화 없음)
+## 핵심 기능
 
 1. **주제 리서치 및 정보 구조화 (`memory` + `record-decision`)** — 조사 결과, 출처, 태그, 아키텍처 결정(ADR), 실패한 시도(Dead End)를 타입이 지정된 컨텍스트 그래프(`.agent_state/context_graph.json`)에 구조화하여 저장합니다.
-2. **안전한 코드 작성 및 검증 실행 (`exec-task` + `compress-output`)** — 빌드/테스트 명령을 실행하고 장황한 로그를 자동으로 70~95% 압축해 컨텍스트 오염을 방지하며 실행 영수증을 그래프에 기록합니다.
+2. **안전한 코드 작성 및 검증 실행 (`exec-task` + `compress-output`)** — 빌드/테스트 명령을 실행하고 `--max-lines`(기본 80줄)를 넘는 로그는 앞부분, 끝부분, 서로 다른 오류·경고 줄만 남겨 압축하며 실행 영수증을 그래프에 기록합니다. 측정값: 1,375줄 `git log -p`에서 추정 토큰 93% 감소, 143줄 패키지 목록에서 78% 감소. 짧은 로그는 그대로 둡니다. `exec-task`는 실행한 명령의 종료 코드로 끝나며, 시간 초과는 124입니다.
 3. **전문 AI 서브에이전트 위임 (`delegate` + `lease`)** — `researcher`, `architect`, `implementer`, `reviewer`, `verifier` 역할별로 토큰 예산에 맞게 가지치기된 작업 브리프와 파일 충돌 방지 잠금(TTL Lease), 8개 하네스별 실행 명령을 자동 생성합니다.
 4. **장기 프로젝트용 그래프 메모리 (`context_graph.json` + `query-graph` + `resume-context`)** — 단순 선형 Markdown 요약 대신 의존성 그래프를 역추적하여 다음 작업에 꼭 필요한 상위 노드·파일·결정사항만 `--token-budget` 한도 내로 복원하고 Git 드리프트까지 감지합니다.
 5. **대규모 스킬 라이브러리 지능형 라우팅 (`discover-skills`)** — 설치된 모든 CLI 스킬 디렉터리에서 YAML 프론트매터(`name`, `description`)만 읽어 컨텍스트 낭비 없이 현재 작업에 맞는 1~2개의 스킬을 즉시 추천합니다.
@@ -28,7 +28,7 @@
 | --- | --- | --- |
 | **Claude Code** | `~/.claude/skills/context-budget-orchestrator` | JSONL `usage`, `PreToolUse` 훅, `claude -p` |
 | **Gemini CLI** | `~/.gemini/skills/context-budget-orchestrator` | `usageMetadata`, `BeforeTool` 훅, `gemini -p` |
-| **OpenAI Codex CLI** | `~/.agents/skills/context-budget-orchestrator` | `total_tokens`, `AGENTS.md`, `codex exec` |
+| **OpenAI Codex CLI** | `~/.agents/skills/context-budget-orchestrator` | 롤아웃 파일의 `last_token_usage`, `AGENTS.md`, `codex exec` |
 | **GitHub Copilot CLI** | `~/.copilot/skills/context-budget-orchestrator` | `/skills reload`, `.github/skills/`, `gh copilot -p` |
 | **OpenCode** | `~/.config/opencode/skills/context-budget-orchestrator` | `provider/model` 접두사 지원, `opencode run` |
 | **OpenClaw** | `~/.openclaw/skills/context-budget-orchestrator` | `~/.openclaw/sessions`, `openclaw agent run` |
@@ -44,11 +44,18 @@ bash install.sh
 ```
 
 ```bash
-bash install.sh --doctor      # Python 3.9+, 6개 하네스 설치 상태 및 전체 테스트 점검
+bash install.sh --doctor      # Python 3.9+, 8개 설치 경로 상태 및 전체 테스트 점검
 bash install.sh --project .   # 현재 저장소의 .agents/skills/ 및 .github/skills/에 설치
 bash install.sh --copy        # 심볼릭 링크 대신 파일 복사 모드로 설치
 bash install.sh --uninstall   # 모든 글로벌 설치 경로 정리
 ```
+
+## 한계
+
+- `audit scan`은 정규식으로 한 줄씩 검사합니다. 확인할 위치를 알려 줄 뿐 증명이 아니며, 여러 줄에 걸친 문제는 놓칩니다. CI에서는 `--fail-on HIGH`로 종료 코드를 받을 수 있습니다.
+- 규정 준수 매핑 중 OWASP 열은 공식 CWE 목록을 따르고, PCI-DSS·SOC 2·ISO 27001 열은 이 프로젝트의 해석입니다.
+- 내장 표에 없는 모델은 200,000 토큰으로 계산합니다. `--limit` 또는 `MODEL_CONTEXT_LIMIT`으로 지정하세요.
+- 위임 명령은 `claude`와 `gemini` CLI만 확인할 수 있었습니다. 다른 CLI의 명령은 사용 중인 버전과 비교하세요.
 
 ## 새 세션 재개 방법
 

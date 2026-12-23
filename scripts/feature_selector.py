@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -50,7 +51,7 @@ FEATURE_CATALOG: List[Dict[str, Any]] = [
     {
         "id": "log_compression",
         "label": "Auto-Compressed Code Execution Logs",
-        "detail": "exec-task + compress-output (70-95% log token savings)",
+        "detail": "exec-task + compress-output (long logs cut to errors, head and tail)",
         "default": True,
     },
     {
@@ -194,31 +195,27 @@ def _read_key_posix() -> str:
     import tty
 
     fd = sys.stdin.fileno()
+
+    # os.read, not sys.stdin.read: the text layer would swallow the whole "ESC [ B" of an
+    # arrow key at once, select() would then see nothing more, and the key would read as Esc.
+    def next_byte(wait: Optional[float] = None) -> str:
+        if wait is not None and not select.select([fd], [], [], wait)[0]:
+            return ""
+        return os.read(fd, 1).decode("latin-1")
+
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
+        ch = next_byte()
         if ch == "\x1b":
-            # Wait briefly for escape-sequence continuation so lone Esc does not block
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if not ready:
-                return "ESC"
-            nxt = sys.stdin.read(1)
-            if nxt in ("[", "O"):
-                ready2, _, _ = select.select([fd], [], [], 0.05)
-                if not ready2:
-                    return "ESC"
-                code = sys.stdin.read(1)
-                if code == "A":
-                    return "UP"
-                if code == "B":
-                    return "DOWN"
+            if next_byte(0.05) in ("[", "O"):
+                return {"A": "UP", "B": "DOWN"}.get(next_byte(0.05), "ESC")
             return "ESC"
         if ch in ("\r", "\n"):
             return "ENTER"
         if ch == " ":
             return "SPACE"
-        if ch == "\x03":
+        if ch in ("\x03", ""):  # Ctrl-C, or the terminal went away
             return "ESC"
         return ch
     finally:
@@ -263,9 +260,11 @@ def run_interactive_tui(initial_map: Dict[str, bool], title: str = "context-budg
         nonlocal rendered_lines
         if rendered_lines > 0:
             sys.stdout.write(f"\x1b[{rendered_lines}A\r")
+        # A line that wraps would take two rows and break the redraw, so cut to the width.
+        width = max(20, shutil.get_terminal_size((100, 24)).columns - 1)
         lines = [
-            f"\x1b[1;36m{title}\x1b[0m",
-            "\x1b[90m  ↑/↓ (or j/k) move  ·  Space toggle  ·  a all  ·  n none  ·  d defaults  ·  Enter confirm  ·  q cancel\x1b[0m",
+            f"\x1b[1;36m{title[:width]}\x1b[0m",
+            "\x1b[90m" + "  ↑/↓ (or j/k) move  ·  Space toggle  ·  a all  ·  n none  ·  d defaults  ·  Enter confirm  ·  q cancel"[:width] + "\x1b[0m",
             "",
         ]
         for idx, feat in enumerate(FEATURE_CATALOG):
@@ -273,11 +272,13 @@ def run_interactive_tui(initial_map: Dict[str, bool], title: str = "context-budg
             is_on = bool(selected.get(feat["id"], False))
             pointer = "\x1b[1;36m❯\x1b[0m" if is_cur else " "
             box = "\x1b[1;32m[✓]\x1b[0m" if is_on else "\x1b[90m[ ]\x1b[0m"
-            lbl = f"\x1b[1;97m{feat['label']}\x1b[0m" if is_cur else feat["label"]
-            lines.append(f" {pointer} {box} {lbl} \x1b[90m— {feat['detail']}\x1b[0m\x1b[K")
+            label = feat["label"][: width - 7]
+            detail = f" — {feat['detail']}"[: max(0, width - 7 - len(label))]
+            lbl = f"\x1b[1;97m{label}\x1b[0m" if is_cur else label
+            lines.append(f" {pointer} {box} {lbl}\x1b[90m{detail}\x1b[0m\x1b[K")
         lines.append("")
         enabled_cnt = sum(1 for v in selected.values() if v)
-        lines.append(f"\x1b[36m  Enabled: {enabled_cnt}/{total} feature(s). Press Enter to save & proceed.\x1b[0m\x1b[K")
+        lines.append("\x1b[36m" + f"  Enabled: {enabled_cnt}/{total} feature(s). Press Enter to save & proceed."[:width] + "\x1b[0m\x1b[K")
         sys.stdout.write("\n".join(lines) + "\n")
         sys.stdout.flush()
         rendered_lines = len(lines)

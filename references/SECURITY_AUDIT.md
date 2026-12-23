@@ -1,6 +1,6 @@
 # Built-In Defensive Security & Code Audit Guide
 
-`scripts/budget_engine.py audit` (backed by zero-dependency `scripts/security_audit.py`) integrates enterprise static security auditing, compliance mapping, API contract review, baseline diffing, and multi-format reporting directly into the orchestrator.
+`scripts/budget_engine.py audit` (backed by zero-dependency `scripts/security_audit.py`) integrates static security auditing, compliance pointers, API contract review, baseline diffing, and multi-format reporting directly into the orchestrator.
 
 ## 1. Scoped Boundaries (`--scope-nl` or `init-scope`)
 Define authorized boundaries using either flags or natural language:
@@ -22,7 +22,7 @@ python3 scripts/budget_engine.py audit --action scan \
 ```
 
 ## 3. OpenAPI / Swagger Static Security Contract Audit (`openapi`)
-Audit API specs offline for cleartext `http://` servers, unauthenticated mutating/admin endpoints, credentials in URL query parameters, and missing requestBody schemas:
+Audit JSON specs (OpenAPI 3.x, Swagger 2.0; local `$ref`s are followed, YAML is not read) offline for cleartext `http://` servers, unauthenticated mutating/admin endpoints, credentials in URL query parameters, and missing requestBody schemas:
 ```bash
 python3 scripts/budget_engine.py audit --action openapi \
   --spec "openapi.json" --formats "sarif,html,md" --workspace "." --json
@@ -34,6 +34,10 @@ Compare two JSON scan baselines or scan while keeping **only** newly introduced 
 python3 scripts/budget_engine.py audit --action diff --baseline baseline.json --current current.json --formats html,json
 python3 scripts/budget_engine.py audit --action scan --path "src" --retest-new baseline.json --json
 ```
+
+Add `--fail-on LOW|MEDIUM|HIGH|CRITICAL` to `scan`, `openapi` or `diff` to end with exit code 1 when a finding of that severity or worse is reported (after `--retest-new`, only new ones count). Without it the exit code is 0 whatever is found.
+
+The OWASP column follows the CWE lists of the Top 10:2021 categories. The PCI-DSS, SOC 2 and ISO 27001 columns are this project's own reading: use them to find the right chapter, not as evidence for an auditor. A CWE without a mapping says `Unmapped`.
 
 ## 5. Seven-Question Triage Gate (`triage`) & Secret Redactor (`redact`)
 - Validate findings against 7 gates (`in-scope`, `reproducible`, `root-cause pinned`, `real impact`, `severity calibrated`, `remediation clear`, `evidence redacted`).

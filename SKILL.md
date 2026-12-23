@@ -18,7 +18,7 @@ Resolve `SKILL_DIR` from the folder containing this `SKILL.md`:
 ENGINE="<SKILL_DIR>/scripts/budget_engine.py"
 ```
 
-## Six-Pillar Operating Loop
+## Operating Loop
 
 ### 0. Automatic Interactive Feature Picker (First Run / On Demand)
 - Before starting a new workspace task (or when asked to pick/change features), check `python3 "$ENGINE" configure --show --workspace "." --json`.
@@ -61,8 +61,8 @@ Before every subtask, run:
 ```bash
 python3 "$ENGINE" gate-check --task-id "<task_id>" --model "<active-model>" --used-tokens "<used_tokens>" --workspace "." --json
 ```
-- On `HALT_AND_HANDOFF`: **STOP immediately** and execute Pillar 5.
-- On `PROCEED`: edit only scoped files, then run builds/tests via `exec-task` (automatically compresses verbose logs by 70–95% and records an execution receipt in the graph):
+- On `HALT_AND_HANDOFF` (exit code 1): **STOP immediately** and execute Pillar 5.
+- On `PROCEED`: edit only scoped files, then run builds/tests via `exec-task` (cuts long logs to head, tail and distinct error lines, ends with the command's own exit code, and records an execution receipt in the graph):
   ```bash
   python3 "$ENGINE" exec-task --task-id "<task_id>" --cmd "<build-or-test-cmd>" --workspace "." --json
   ```

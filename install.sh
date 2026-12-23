@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SKILL_NAME="context-budget-orchestrator"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 INSTALL_ROOT="${DATA_HOME}/agent-skills/${SKILL_NAME}"
@@ -118,10 +118,16 @@ if sys.version_info < (3, 9):
 PY
 }
 
+# True if the path is the folder this script runs from. Such a folder is the source of the
+# copy, so it must never be removed first.
+is_source() {
+  [[ -d "$1" && "$(cd "$1" && pwd -P)" == "$SCRIPT_DIR" ]]
+}
+
 copy_skill_payload() {
   local dest="$1"
   mkdir -p "$dest/scripts" "$dest/references"
-  for f in SKILL.md README.md README.ko.md README.zh.md README.es.md LICENSE install.sh install.ps1; do
+  for f in SKILL.md README.md README.ko.md README.zh.md README.es.md CHANGELOG.md LICENSE install.sh install.ps1; do
     if [[ -f "$SCRIPT_DIR/$f" ]]; then
       cp "$SCRIPT_DIR/$f" "$dest/$f"
     fi
@@ -200,6 +206,10 @@ if [[ -n "$PROJECT_DIR" ]]; then
   echo "Installing ${SKILL_NAME} into project: ${PROJ_ABS}"
   for rel in ".agents/skills/${SKILL_NAME}" ".github/skills/${SKILL_NAME}"; do
     dest="${PROJ_ABS}/${rel}"
+    if is_source "$dest"; then
+      echo "  kept (this script runs from it): $dest"
+      continue
+    fi
     remove_path_safely "$dest"
     copy_skill_payload "$dest"
     echo "  installed: $dest"
@@ -214,12 +224,18 @@ fi
 
 echo "Installing ${SKILL_NAME} globally (mode: ${MODE})..."
 if [[ "$MODE" == "symlink" ]]; then
-  remove_path_safely "$INSTALL_ROOT"
-  copy_skill_payload "$INSTALL_ROOT"
+  if ! is_source "$INSTALL_ROOT"; then
+    remove_path_safely "$INSTALL_ROOT"
+    copy_skill_payload "$INSTALL_ROOT"
+  fi
   echo "  installed canonical payload: $INSTALL_ROOT"
 
   for target in "${TARGETS[@]}"; do
     mkdir -p "$(dirname "$target")"
+    if [[ ! -L "$target" ]] && is_source "$target"; then
+      echo "  kept (this script runs from it): $target"
+      continue
+    fi
     remove_path_safely "$target"
     ln -s "$INSTALL_ROOT" "$target"
     echo "  linked: $target -> $INSTALL_ROOT"
@@ -227,6 +243,10 @@ if [[ "$MODE" == "symlink" ]]; then
 else
   for target in "${TARGETS[@]}"; do
     mkdir -p "$(dirname "$target")"
+    if [[ ! -L "$target" ]] && is_source "$target"; then
+      echo "  kept (this script runs from it): $target"
+      continue
+    fi
     remove_path_safely "$target"
     copy_skill_payload "$target"
     echo "  copied: $target"

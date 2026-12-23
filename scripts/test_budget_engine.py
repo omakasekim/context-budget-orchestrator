@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exhaustive unittest suite for context-budget-orchestrator v3.0 (all capabilities + multi-harness)."""
+"""Exhaustive unittest suite for context-budget-orchestrator (all capabilities + multi-harness)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,7 +23,10 @@ import budget_engine  # noqa: E402
 class FlagshipV3OrchestratorTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.workspace = Path(self._tmp.name)
+        self.workspace = Path(self._tmp.name).resolve() / "ws"
+        self.home = Path(self._tmp.name).resolve() / "home"
+        self.workspace.mkdir()
+        self.home.mkdir()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -34,6 +38,10 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
         stdin_text: str | None = None,
     ) -> tuple[int, dict]:
         env = os.environ.copy()
+        # Never read the real transcripts, skills or settings of whoever runs the tests.
+        env["HOME"] = env["USERPROFILE"] = str(self.home)
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "MODEL_CONTEXT_LIMIT"):
+            env.pop(key, None)
         if env_override:
             env.update(env_override)
         proc = subprocess.run(
@@ -51,7 +59,7 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
     def test_01_multi_harness_models_and_token_estimation(self) -> None:
         self.assertEqual(budget_engine.resolve_context_limit("deepseek/deepseek-v4"), 1_000_000)
         self.assertEqual(budget_engine.resolve_context_limit("xai/grok-4"), 256_000)
-        self.assertEqual(budget_engine.resolve_context_limit("anthropic/claude-sonnet-4-6"), 200_000)
+        self.assertEqual(budget_engine.resolve_context_limit("anthropic/claude-sonnet-4-6"), 1_000_000)
         self.assertEqual(budget_engine.resolve_context_limit("google/gemini-2.5-pro"), 1_048_576)
         self.assertEqual(budget_engine.resolve_context_limit("openai/gpt-5-codex"), 400_000)
 
@@ -240,6 +248,7 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
         hook_proc = subprocess.run(
             [sys.executable, str(HOOK_PATH), "--model", "grok-4", "--limit", "100000"],
             input=json.dumps({"extra_tokens": 72000}),
+            env={**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)},
             capture_output=True,
             text=True,
             check=True,
@@ -720,6 +729,485 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}]}]}}]
         info = budget_engine.analyze_transcript(self._claude_transcript(records))
         self.assertEqual(info["breakdown"]["tool_output"], budget_engine.IMAGE_BLOCK_TOKEN_ESTIMATE)
+
+    # ------------------------------------------------------------------
+    # Regressions fixed after 3.5.0
+    # ------------------------------------------------------------------
+
+    def _ws(self, *cli_args: str, **kw) -> tuple[int, dict]:
+        return self._run_cli(*cli_args, "--workspace", str(self.workspace), **kw)
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.email=dev@example.com", "-c", "user.name=Dev", "-c", "commit.gpgsign=false", *args],
+            cwd=str(self.workspace), check=True, capture_output=True, text=True,
+        ).stdout
+
+    def _commit(self, message: str, **files: str) -> None:
+        for name, text in files.items():
+            path = self.workspace / name.replace("__", "/").replace("_DOT_", ".")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-m", message)
+
+    def _plan(self, tasks: list, *extra: str) -> dict:
+        rc, plan = self._ws("plan-schedule", "--tasks-json", json.dumps(tasks), *extra)
+        self.assertEqual(rc, 0, plan)
+        return plan
+
+    def test_14_current_claude_models_have_their_real_window(self) -> None:
+        for name in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-4-6"):
+            self.assertEqual(budget_engine.resolve_context_limit(name), 1_000_000, name)
+        for name in ("claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-5-20250929", "claude-opus-4-1", "claude-opus-4-20250514"):
+            self.assertEqual(budget_engine.resolve_context_limit(name), 200_000, name)
+
+    def test_15_gate_check_uses_the_window_of_the_given_model(self) -> None:
+        self._plan([{"id": "t1", "title": "A"}], "--model", "gemini-2.5-pro")
+        rc, gate = self._ws("gate-check", "--task-id", "t1", "--model", "claude-haiku-4-5", "--used-tokens", "190000")
+        self.assertEqual(gate["context_limit"], 200_000)
+        self.assertEqual(gate["decision"], "HALT_AND_HANDOFF")
+        self.assertEqual(rc, 1)
+        # Same model as the plan: an explicit --limit given at planning time is kept.
+        self._plan([{"id": "t1", "title": "A"}], "--model", "gpt-4o", "--limit", "90000")
+        rc, gate = self._ws("gate-check", "--task-id", "t1", "--model", "gpt-4o", "--used-tokens", "100")
+        self.assertEqual((rc, gate["context_limit"], gate["decision"]), (0, 90000, "PROCEED"))
+
+    def test_16_claude_scan_ignores_files_that_are_not_transcripts(self) -> None:
+        proj = self.home / ".claude" / "projects" / "p"
+        for sub in ("memory", "sess/tool-results", "sess/subagents"):
+            (proj / sub).mkdir(parents=True)
+        usage = {"type": "assistant", "message": {"role": "assistant", "content": [], "usage": {"input_tokens": 5000, "output_tokens": 1}}}
+        (proj / "sess.jsonl").write_text(json.dumps(usage) + "\n", encoding="utf-8")
+        os.utime(proj / "sess.jsonl", (1_000_000, 1_000_000))
+        (proj / "memory" / "MEMORY.md").write_text("note", encoding="utf-8")
+        (proj / "sess" / "tool-results" / "x.txt").write_text("log", encoding="utf-8")
+        (proj / "sess" / "subagents" / "agent-1.jsonl").write_text("{}\n", encoding="utf-8")
+        rc, data = self._run_cli("inspect-session")
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["transcript_path"].endswith("sess.jsonl"), data["transcript_path"])
+        self.assertEqual(data["used_tokens"], 5001)
+
+    def test_17_codex_rollout_token_counts(self) -> None:
+        path = self.workspace / "rollout.jsonl"
+        records = [
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello " * 50}]}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "output": "line\n" * 900}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": 900000, "output_tokens": 9000, "total_tokens": 909000},
+                "last_token_usage": {"input_tokens": 41000, "cached_input_tokens": 30000, "output_tokens": 1000, "total_tokens": 42000}}}},
+        ]
+        path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+        info = budget_engine.analyze_transcript(path)
+        self.assertEqual(info["tokens"], 42000)  # what is in the window now, not the session total
+        self.assertGreater(info["breakdown"]["tool_output"], info["breakdown"]["user"])
+        self.assertGreater(info["breakdown"]["user"], 0)
+
+    def test_18_auto_plan_orders_every_import_and_survives_cycles(self) -> None:
+        files = {
+            "app.py": "import service\n",
+            "service.py": "import models\nimport helpers\n",
+            "models.py": "X = 1\n", "helpers.py": "Y = 1\n",
+            "cyc_a.py": "import cyc_b\n", "cyc_b.py": "import cyc_a\nimport models\n",
+            "web/user.service.ts": "export const u = 1;\n",
+            "web/main.ts": "import './user.service';\nconst x = import('./lazy');\n",
+            "web/lazy.ts": "export {};\n",
+        }
+        for name, text in files.items():
+            (self.workspace / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.workspace / name).write_text(text, encoding="utf-8")
+        rc, plan = self._ws("auto-plan")
+        self.assertEqual(rc, 0, plan)
+        order = {t["files_to_read"][0]: i for i, t in enumerate(plan["tasks"])}
+        wave = {t["files_to_read"][0]: t["parallel_wave"] for t in plan["tasks"]}
+        for before, after in (("models.py", "service.py"), ("helpers.py", "service.py"), ("service.py", "app.py"),
+                              ("models.py", "cyc_b.py"), ("web/user.service.ts", "web/main.ts"), ("web/lazy.ts", "web/main.ts")):
+            self.assertLess(order[before], order[after], (before, after))
+            self.assertLess(wave[before], wave[after], (before, after))
+        self.assertEqual(plan["import_cycles"], [["cyc_a.py", "cyc_b.py"]])
+
+    def test_19_auto_plan_resolves_src_layout_packages(self) -> None:
+        pkg = self.workspace / "src" / "shop"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "zbase.py").write_text("X = 1\n", encoding="utf-8")
+        (pkg / "api.py").write_text("from shop.zbase import X\n", encoding="utf-8")
+        _, plan = self._ws("auto-plan", "--path", "src")
+        by_file = {t["files_to_read"][0]: t for t in plan["tasks"]}
+        self.assertIn(by_file["src/shop/zbase.py"]["id"], by_file["src/shop/api.py"]["dependencies"])
+
+    def test_20_split_parts_all_fit_the_ceiling(self) -> None:
+        (self.workspace / "small.py").write_text("a = 1\n" * 50, encoding="utf-8")
+        (self.workspace / "huge.py").write_text("value = compute(1, 2)\n" * 12000, encoding="utf-8")
+        for out in (1000, 200_000):
+            plan = self._plan([{"id": "big", "title": "Big", "files_to_read": ["small.py", "huge.py"], "expected_output_tokens": out}], "--limit", "60000")
+            self.assertGreater(len(plan["tasks"]), 2)
+            for t in plan["tasks"]:
+                self.assertLessEqual(t["estimated_tokens"], plan["safe_ceiling_tokens"], t["id"])
+            self.assertGreaterEqual(sum(t["expected_output_tokens"] for t in plan["tasks"]), out)
+
+    def test_21_new_plan_does_not_inherit_completion_or_lose_the_old_plan(self) -> None:
+        self._plan([{"id": "mod_1", "title": "Refactor: a.py"}, {"id": "mod_2", "title": "Refactor: b.py"}])
+        self._ws("lease", "--action", "complete", "--task-id", "mod_1")
+        plan = self._plan([{"id": "mod_1", "title": "Refactor: other.py"}])
+        _, res = self._ws("resume-context")
+        self.assertEqual([t["id"] for t in res["next_batch_tasks"]], ["mod_1"])
+        self.assertTrue(any("mod_2" in w for w in plan["warnings"]), plan["warnings"])
+        self.assertEqual(len(list((self.workspace / ".agent_state" / "archive").glob("schedule_*.json"))), 1)
+        # Re-planning the same task keeps its completion.
+        self._ws("lease", "--action", "complete", "--task-id", "mod_1")
+        self._plan([{"id": "mod_1", "title": "Refactor: other.py"}])
+        _, res = self._ws("resume-context")
+        self.assertEqual(res["pending_count"], 0)
+
+    def test_22_damaged_state_is_reported_and_never_overwritten(self) -> None:
+        self._ws("memory", "--action", "add", "--title", "keep", "--content", "important")
+        sched = self.workspace / ".agent_state" / "schedule.json"
+        damaged = sched.read_text(encoding="utf-8")[:-20]
+        sched.write_text(damaged, encoding="utf-8")
+        rc, data = self._ws("memory", "--action", "add", "--title", "new", "--content", "x")
+        self.assertEqual(rc, 1)
+        self.assertIn("schedule.json", data["error"])
+        self.assertEqual(sched.read_text(encoding="utf-8"), damaged)
+
+    def test_23_generated_ids_never_replace_an_entry(self) -> None:
+        add = ("memory", "--action", "add", "--content", "c")
+        self._ws(*add, "--title", "one")
+        self._ws(*add, "--title", "custom", "--id", "MEM-03")
+        self._ws(*add, "--title", "three")
+        _, listed = self._ws("memory", "--action", "list")
+        self.assertEqual(sorted(m["title"] for m in listed["memories"]), ["custom", "one", "three"])
+        self._ws("record-decision", "--decision", "a", "--id", "ADR-02")
+        _, dec = self._ws("record-decision", "--decision", "b")
+        self.assertEqual(dec["total_decisions"], 2)
+
+    def test_24_memory_list_shows_every_kind_by_default(self) -> None:
+        self._ws("memory", "--action", "add", "--kind", "fact", "--title", "port", "--content", "8080")
+        _, listed = self._ws("memory", "--action", "list")
+        self.assertEqual(listed["count"], 1)
+        _, found = self._ws("memory", "--action", "query", "--query", "port")
+        self.assertEqual(found["count"], 1)
+
+    def test_25_leases_compare_real_paths(self) -> None:
+        (self.workspace / "src").mkdir()
+        claim = ("lease", "--action", "claim")
+        self._ws(*claim, "--task-id", "a", "--agent-id", "A", "--files", "src/x.py")
+        for other in ("./src/x.py", "src/../src/x.py", str(self.workspace / "src" / "x.py"), "src"):
+            rc, data = self._ws(*claim, "--task-id", "b", "--agent-id", "B", "--files", other)
+            self.assertEqual(rc, 1, (other, data))
+            rc, data = self._ws("verify", "--action", "arbitrate", "--agent-id", "B", "--files", other)
+            self.assertEqual((rc, data["verdict"]), (1, "REFUSED"), other)
+        # A dot folder is not the folder without the dot.
+        self._ws(*claim, "--task-id", "c", "--agent-id", "A", "--files", ".github/ci.yml")
+        rc, _ = self._ws("verify", "--action", "arbitrate", "--agent-id", "B", "--files", "github/ci.yml")
+        self.assertEqual(rc, 0)
+        rc, _ = self._ws("verify", "--action", "arbitrate", "--agent-id", "B")
+        self.assertEqual(rc, 1)  # nothing requested is an error, not a grant
+
+    def test_26_only_the_holder_can_release_a_lease(self) -> None:
+        self._ws("lease", "--action", "claim", "--task-id", "a", "--agent-id", "A", "--files", "x.py")
+        rc, _ = self._ws("lease", "--action", "release", "--task-id", "a", "--agent-id", "B")
+        self.assertEqual(rc, 1)
+        _, st = self._ws("lease", "--action", "status")
+        self.assertEqual(st["active_count"], 1)
+        rc, _ = self._ws("lease", "--action", "release", "--task-id", "a", "--agent-id", "A")
+        self.assertEqual(rc, 0)
+
+    def test_27_concurrent_claims_have_one_winner(self) -> None:
+        env = {**os.environ, "HOME": str(self.home)}
+        for round_no in range(3):
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, str(ENGINE_PATH), "lease", "--action", "claim", "--task-id", f"r{round_no}t{i}",
+                     "--agent-id", f"w{i}", "--files", f"shared{round_no}.py", "--workspace", str(self.workspace), "--json"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                for i in range(8)
+            ]
+            self.assertEqual(sorted(p.wait() for p in procs), [0] + [1] * 7)
+
+    def test_28_exec_task_exit_code_timeout_and_bytes(self) -> None:
+        self._plan([{"id": "t1", "title": "A"}])
+        rc, data = self._ws("exec-task", "--task-id", "t1", "--cmd", "exit 7")
+        self.assertEqual((rc, data["exit_code"], data["passed"]), (7, 7, False))
+        rc, data = self._ws("exec-task", "--cmd", "printf '\\377\\376ok'")
+        self.assertEqual(rc, 0, data)
+        self.assertIn("ok", data["output"])
+        start = time.monotonic()
+        rc, data = self._ws("exec-task", "--task-id", "t1", "--timeout", "5", "--cmd", "echo begun; sleep 40 & sleep 40; echo no")
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual((rc, data["timed_out"], data["passed"]), (124, True, False))
+        self.assertIn("begun", data["output"])
+        state = json.loads((self.workspace / ".agent_state" / "schedule.json").read_text(encoding="utf-8"))
+        self.assertTrue(state["execution_receipts"][-1]["timed_out"])
+
+    def test_29_verify_handoff_checks_every_changed_file(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("init", a_DOT_py="x = 1\n", z_DOT_py="x = 1\n")
+        (self.workspace / "a.py").write_text("def broken(:\n", encoding="utf-8")  # first line of git status
+        (self.workspace / "new dir").mkdir()
+        (self.workspace / "new dir" / "caf\u00e9.py").write_text("def broken(:\n", encoding="utf-8")
+        rc, data = self._ws("verify-handoff")
+        self.assertEqual(rc, 1)
+        self.assertFalse(data["handoff_ready"])
+        self.assertEqual(len(data["issues"]), 2, data["issues"])
+        rc, data = self._ws("verify-handoff", "--files", "missing.py")
+        self.assertEqual((rc, data["handoff_ready"]), (1, False))
+
+    def test_30_heading_underline_is_not_a_conflict(self) -> None:
+        (self.workspace / "doc.rst").write_text("Heading\n=======\n", encoding="utf-8")
+        rc, data = self._ws("verify-handoff", "--files", "doc.rst")
+        self.assertEqual((rc, data["issues"]), (0, []))
+        (self.workspace / "doc.rst").write_text("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n", encoding="utf-8")
+        rc, _ = self._ws("verify-handoff", "--files", "doc.rst")
+        self.assertEqual(rc, 1)
+
+    def test_31_save_worklog_does_not_invent_a_zero_usage(self) -> None:
+        _, saved = self._ws("save-worklog", "--objective", "keep {{RESUME_POINTER}} literal", "--resume-pointer", "HERE")
+        self.assertEqual(saved["session_metrics"]["status"], "UNKNOWN")
+        text = Path(saved["worklog_path"]).read_text(encoding="utf-8")
+        self.assertIn("not measured", text)
+        self.assertIn("keep {{RESUME_POINTER}} literal", text)
+
+    def test_32_no_drift_when_nothing_changed(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("init", a_DOT_py="x = 1\n")
+        self._ws("save-worklog", "--objective", "o", "--used-tokens", "10")
+        _, res = self._ws("resume-context")
+        self.assertFalse(res["git_drift_detected"], res["drift_details"])
+
+    def test_33_delegate_brief_is_usable_and_stays_inside_the_workspace(self) -> None:
+        self._plan([{"id": "../../../escape", "title": "A"}])
+        rc, data = self._ws("delegate", "--task-id", "../../../escape", "--harness", "claude")
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(Path(data["brief_path"]).parent, self.workspace / ".agent_state" / "delegations")
+        self.assertIn(str(ENGINE_PATH), data["brief_markdown"])
+        self.assertIn("--workspace", data["brief_markdown"])
+        spaced = self.workspace / "my $(touch owned) dir"
+        spaced.mkdir()
+        rc, _ = self._run_cli("plan-schedule", "--tasks-json", json.dumps([{"id": "t", "title": "A"}]), "--workspace", str(spaced))
+        _, data = self._run_cli("delegate", "--task-id", "t", "--workspace", str(spaced))
+        shown = subprocess.run(["sh", "-c", data["dispatch_command"].replace("claude -p", "printf %s", 1)],
+                               cwd=str(self.workspace), capture_output=True, text=True, check=True).stdout
+        self.assertTrue(shown.startswith("# Subagent Delegation Brief"), shown)
+        self.assertFalse((self.workspace / "owned").exists())
+
+    def test_34_compression_respects_max_lines_and_reports_dropped_errors(self) -> None:
+        log = "\n".join(f"ERROR in module_{chr(97 + i % 26)}{chr(97 + i // 26)}" for i in range(300))
+        for cap in (25, 40, 80):
+            comp = budget_engine.compress_tool_output(log, max_lines=cap)
+            self.assertLessEqual(comp["compressed_lines"], cap)
+            self.assertGreater(comp["signal_lines_dropped"], 0)
+            self.assertIn(f"{comp['signal_lines_dropped']} more error/warning", comp["compressed_text"])
+
+    def test_35_shipped_rejects_reverts_and_uncommitted_files(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("PAY-1: add charge", pay_DOT_py="x = 1\n")
+        shipped = ("verify", "--action", "shipped")
+        (self.workspace / "extra.py").write_text("x = 1\n", encoding="utf-8")
+        rc, data = self._ws(*shipped, "--claim", "PAY-1", "--files", "pay.py", "extra.py")
+        self.assertEqual((rc, data["missing_files"]), (1, ["extra.py"]))
+        rc, _ = self._ws(*shipped, "--claim", "PAY-1", "--files", "pay.py")
+        self.assertEqual(rc, 0)
+        for i in range(25):
+            self._git("commit", "--allow-empty", "-m", f"chore {i}")
+        rc, _ = self._ws(*shipped, "--claim", "PAY-1")
+        self.assertEqual(rc, 0, "a claim older than 20 commits is still shipped")
+        self._commit("Fixes #12 in cart", cart_DOT_py="x = 1\n")
+        rc, _ = self._ws(*shipped, "--claim", "#12")
+        self.assertEqual(rc, 0)
+        sha = self._git("log", "--format=%H", "--grep=PAY-1").split()[0]
+        self._git("revert", "--no-edit", sha)
+        rc, data = self._ws(*shipped, "--claim", "PAY-1")
+        self.assertEqual((rc, data["reason"]), (1, "REVERTED"))
+
+    def test_36_commit_audit_accepts_honest_commits(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("init", old_DOT_py="x = 1\n", keep_DOT_py="y = 1\n")
+        (self.workspace / "old.py").unlink()
+        self._commit("remove dead module")
+        self._commit("docs: add install guide", INSTALL_DOT_md="run it\n")
+        self._commit("add tests for parser", tests__unit__parser_DOT_py="import pytest\ndef test_p():\n    with pytest.raises(ValueError):\n        int('x')\n")
+        self._git("checkout", "-b", "side", "HEAD~1")
+        self._commit("side work", side_DOT_py="z = 1\n")
+        self._git("checkout", "main")
+        self._git("merge", "--no-ff", "--no-edit", "side")
+        self._git("config", "diff.noprefix", "true")
+        rc, data = self._ws("verify", "--action", "commit-audit", "--strict")
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["backed_count"], data["commits_audited"])
+        self._commit("add login test", tests__test_login_DOT_py="def test_login():\n    pass\n")
+        rc, data = self._ws("verify", "--action", "commit-audit", "--strict", "--max-commits", "1")
+        self.assertEqual(rc, 1)
+        rc, _ = self._ws("verify", "--action", "commit-audit", "--range=--output=owned")
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.workspace / "owned").exists())
+
+    def test_37_liveness_sees_untracked_staged_and_non_git_work(self) -> None:
+        live = ("verify", "--action", "liveness", "--stall-threshold", "2")
+        note = self.workspace / "note.txt"
+        for text in ("a", "b", "c"):  # no git repository at all
+            note.write_text(text, encoding="utf-8")
+            rc, data = self._ws(*live)
+            self.assertEqual((rc, data["verdict"]), (0, "MOVING"), text)
+        self._git("init", "-b", "main")
+        for text in ("d", "e", "f"):
+            note.write_text(text, encoding="utf-8")
+            self.assertEqual(self._ws(*live)[0], 0, "untracked " + text)
+        for text in ("g", "h"):
+            note.write_text(text, encoding="utf-8")
+            self._git("add", "note.txt")
+            self.assertEqual(self._ws(*live)[0], 0, "staged " + text)
+        self.assertEqual(self._ws(*live)[0], 1)
+
+    def _scan(self, name: str, text: str) -> set:
+        path = self.workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        rc, data = self._ws("audit", "--action", "scan", "--path", name)
+        self.assertEqual(rc, 0, data)
+        return {f["rule_id"] for f in data["findings"]}
+
+    def test_38_audit_rules_hits_and_misses(self) -> None:
+        self.assertNotIn("DESER-UNSAFE", self._scan("a.py", "yaml.load(f, Loader=yaml.SafeLoader)\n"))
+        self.assertIn("DESER-UNSAFE", self._scan("a.py", "yaml.load(f)\n"))
+        self.assertNotIn("EVAL-DYNAMIC", self._scan("a.js", "const m = pattern.exec(line);\n"))
+        self.assertIn("EVAL-DYNAMIC", self._scan("a.js", "x = eval(userInput);\n"))
+        key = "AKIA" + "1234567890ABCDEF"
+        self.assertIn("SECRET-HARDCODED", self._scan("b.py", f"# old key {key}\n"))
+        self.assertIn("SECRET-HARDCODED", self._scan(".env", f"AWS={key}\n"))
+        self.assertIn("SECRET-HARDCODED", self._scan("c.py", "k = 'sk-ant-api03-" + "a1B2" * 8 + "'\n"))
+
+    def test_39_a_secret_cut_by_the_snippet_limit_is_not_leaked(self) -> None:
+        key = "ghp_" + "Zz9" * 12
+        (self.workspace / "x.py").write_text("v = '" + "p" * 115 + " " + key + "'\n", encoding="utf-8")
+        _, data = self._ws("audit", "--action", "scan")
+        self.assertEqual(data["total_findings"], 1)
+        self.assertNotIn("ghp_", json.dumps(data["findings"]))
+
+    def test_40_compliance_mapping_follows_owasp_and_does_not_guess(self) -> None:
+        import security_audit as sa
+
+        expected = {"CWE-295": "A07", "CWE-347": "A02", "CWE-614": "A05", "CWE-1004": "A05", "CWE-200": "A01",
+                    "CWE-915": "A08", "CWE-1021": "A04", "CWE-598": "A04", "CWE-89": "A03", "CWE-918": "A10"}
+        for cwe, cat in expected.items():
+            self.assertTrue(sa._attach_compliance(cwe)["owasp"].startswith(cat), cwe)
+        for cwe in ("CWE-477", "CWE-1333", "CWE-250"):
+            self.assertEqual(sa._attach_compliance(cwe)["owasp"], "Unmapped", cwe)
+
+    def test_41_audit_gate_formats_and_xml(self) -> None:
+        (self.workspace / "a|b c.py").write_text("eval(x) # \x1b[0m\n", encoding="utf-8")
+        rc, _ = self._ws("audit", "--action", "scan", "--fail-on", "CRITICAL")
+        self.assertEqual(rc, 0)
+        rc, data = self._ws("audit", "--action", "scan", "--fail-on", "HIGH", "--formats", "junit,sarif,md,json")
+        self.assertEqual(rc, 1)
+        import xml.etree.ElementTree as ET
+        ET.parse(data["exported_reports"]["junit"])
+        sarif = json.loads(Path(data["exported_reports"]["sarif"]).read_text(encoding="utf-8"))
+        uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        self.assertEqual(uri, "a%7Cb%20c.py")
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["version"], budget_engine.ENGINE_VERSION)
+        rc, data = self._ws("audit", "--action", "scan", "--formats", "pdf")
+        self.assertEqual(rc, 1)
+        self.assertIn("pdf", data["error"])
+
+    def test_42_long_minified_line_is_scanned_quickly(self) -> None:
+        (self.workspace / "min.js").write_text("key=token=secret(" * 60000 + ";el.innerHTML = x", encoding="utf-8")
+        start = time.monotonic()
+        _, data = self._ws("audit", "--action", "scan")
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertIn("XSS-DOM-SINK", {f["rule_id"] for f in data["findings"]})
+
+    def test_43_openapi_refs_optional_auth_and_swagger2(self) -> None:
+        def audit(doc: dict) -> set:
+            path = self.workspace / "api.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            rc, data = self._ws("audit", "--action", "openapi", "--spec", "api.json")
+            self.assertEqual(rc, 0, data)
+            return {f["rule_id"] for f in data["findings"]}
+
+        body = {"content": {"multipart/form-data": {"schema": {"type": "object"}}}}
+        doc = {"servers": [{"url": "https://a.example"}], "security": [{"key": []}],
+               "components": {"requestBodies": {"B": body}, "parameters": {"T": {"in": "query", "name": "token"}}},
+               "paths": {"/x": {"post": {"requestBody": {"$ref": "#/components/requestBodies/B"}}, "put": {"requestBody": body}}}}
+        self.assertEqual(audit(doc), set())
+        doc["paths"]["/x"]["parameters"] = [{"$ref": "#/components/parameters/T"}]
+        self.assertEqual(audit(doc), {"OPENAPI-SECRET-IN-QUERY"})
+        self.assertEqual(audit({"security": [{}, {"key": []}], "paths": {"/x": {"delete": {}}}}), {"OPENAPI-UNAUTH-ENDPOINT"})
+        self.assertEqual(audit({"swagger": "2.0", "host": "a.example", "schemes": ["http"], "paths": {}}), {"OPENAPI-CLEARTEXT-SERVER"})
+        self.assertEqual(audit({"servers": [{"url": "http://localhost.evil.example"}], "paths": {}}), {"OPENAPI-CLEARTEXT-SERVER"})
+
+    def test_44_hook_never_crashes_the_host(self) -> None:
+        env = {**os.environ, "HOME": str(self.home)}
+        for payload in ('{"extra_tokens": "many"}', '{"transcript_path": 5}', "[1]", "{broken", '{"context_limit": "x"}'):
+            proc = subprocess.run([sys.executable, str(HOOK_PATH)], input=payload, capture_output=True, text=True, env=env, check=False)
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""), payload)
+            self.assertTrue(json.loads(proc.stdout)["continue"])
+
+    def test_45_hook_takes_the_model_from_the_transcript(self) -> None:
+        path = self._claude_transcript([{"type": "assistant", "message": {
+            "role": "assistant", "model": "claude-opus-5-6", "content": [], "usage": {"input_tokens": 190000, "output_tokens": 10}}}])
+        rc, data = self._run_cli("inspect-session", "--transcript", str(path))
+        self.assertEqual((rc, data["context_limit"], data["status"]), (0, 1_000_000, "GREEN"))
+        self.assertEqual(data["model"], "claude-opus-5-6")
+
+    def test_48_reading_the_word_failed_is_not_a_failure(self) -> None:
+        def result(is_error: bool) -> dict:
+            return {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": "def f(): log('failed')", "is_error": is_error}]}}
+
+        info = budget_engine.analyze_transcript(self._claude_transcript([result(False)] * 4))
+        self.assertFalse(any("failure" in a for a in info["rot_alerts"]), info["rot_alerts"])
+        info = budget_engine.analyze_transcript(self._claude_transcript([result(True)] * 4))
+        self.assertTrue(any("failure" in a for a in info["rot_alerts"]))
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
+    def test_46_arrow_keys_work_in_a_real_terminal(self) -> None:
+        import pty
+        import select
+
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["HOME"] = str(self.home)
+            os.execv(sys.executable, [sys.executable, str(SCRIPT_DIR / "feature_selector.py"), "--workspace", str(self.workspace)])
+
+        def drain(seconds: float) -> bytes:
+            out = b""
+            while select.select([fd], [], [], seconds)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+            return out
+
+        seen = b""
+        for _ in range(40):
+            seen += drain(0.25)
+            if b"Press Enter" in seen:
+                break
+        for key in (b"\x1b[B", b" ", b"\r"):
+            os.write(fd, key)
+            drain(0.4)
+        os.waitpid(pid, 0)
+        os.close(fd)
+        saved = json.loads((self.workspace / ".agent_state" / "features.json").read_text(encoding="utf-8"))
+        self.assertFalse(saved["features"]["auto_plan_waves"])
+        self.assertTrue(saved["features"]["budget_gates"])
+
+    @unittest.skipIf(os.name == "nt", "bash installer")
+    def test_47_installer_survives_running_from_its_own_copy(self) -> None:
+        env = {**os.environ, "HOME": str(self.home)}
+        for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+            env.pop(key, None)
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        installed = self.home / ".claude" / "skills" / "context-budget-orchestrator"
+        source = SCRIPT_DIR.parent / "install.sh"
+        for script, extra in ((source, []), (installed / "install.sh", []), (installed / "install.sh", ["--copy"])):
+            proc = subprocess.run(["bash", str(script), "--no-prompt", *extra], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((installed / "scripts" / "budget_engine.py").is_file(), script)
 
 
 if __name__ == "__main__":

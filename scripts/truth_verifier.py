@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -28,14 +29,16 @@ def _run_git(workspace: Path, args: Sequence[str]) -> Tuple[int, str, str]:
         return 127, "", "git binary not found"
     try:
         proc = subprocess.run(
-            ["git", *args],
+            # The user's own diff settings must not change what is parsed here.
+            ["git", "-c", "core.quotepath=off", "-c", "color.ui=never", *args],
             cwd=str(workspace),
             capture_output=True,
-            text=True,
-            timeout=15,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
             check=False,
         )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        return proc.returncode, proc.stdout.strip("\n"), proc.stderr.strip()
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
 
@@ -43,6 +46,44 @@ def _run_git(workspace: Path, args: Sequence[str]) -> Tuple[int, str, str]:
 def _is_git_repo(workspace: Path) -> bool:
     rc, out, _ = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"])
     return rc == 0 and out == "true"
+
+
+def _canonical(workspace: Path, raw: str) -> Path:
+    p = Path(str(raw).strip()).expanduser()
+    return p.resolve() if p.is_absolute() else (workspace / p).resolve()
+
+
+def overlapping_paths(workspace: Path, wanted: Sequence[str], held: Sequence[str]) -> List[str]:
+    """Entries of `wanted` that are the same path as, contain, or lie inside an entry of `held`,
+    however each side spells it (./a.py, src/../a.py, an absolute path)."""
+    root = workspace.resolve()
+    held_paths = [_canonical(root, h) for h in held if str(h).strip()]
+    hits = set()
+    for raw in wanted:
+        if not str(raw).strip():
+            continue
+        w = _canonical(root, raw)
+        if any(w == h or h in w.parents or w in h.parents for h in held_paths):
+            hits.add(str(raw))
+    return sorted(hits)
+
+
+def _claim_pattern(claim: str) -> "re.Pattern[str]":
+    """The claim as a whole word. \\b would never match "#12", and an id that ends in a digit
+    must not match a longer one: AUTH-1 is neither AUTH-12 nor AUTH-1.5."""
+    tail = r"(?!\w|[-.]\d)" if claim[-1:].isdigit() else r"(?!\w)"
+    return re.compile(rf"(?i)(?<!\w){re.escape(claim)}{tail}")
+
+
+def _is_revert(subject: str) -> bool:
+    """True if the commit takes its subject back; a revert of a revert puts it back."""
+    text, reverted = subject.strip(), False
+    while True:
+        m = re.match(r"(?i)revert\b[\s:]*\"?", text)
+        if not m:
+            return reverted
+        reverted = not reverted
+        text = text[m.end():]
 
 
 # ---------------------------------------------------------------------------
@@ -53,10 +94,12 @@ def verify_shipped(
     workspace: Path,
     claim_id: str,
     expected_files: Optional[Sequence[str]] = None,
-    max_commits: int = 80,
+    max_commits: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Verify a claimed task/feature against real git ancestry and non-empty file witnesses.
+    Expected files must be non-empty on disk and part of HEAD. The newest matching commit
+    counts, so work that was reverted later is NOT_SHIPPED. max_commits=None reads all history.
     Never trusts agent self-reports; returns verdict SHIPPED (exit 0) or NOT_SHIPPED (exit 1).
     """
     claim = claim_id.strip()
@@ -76,7 +119,7 @@ def verify_shipped(
     # Inspect reachable git history from HEAD
     rc, log_out, _ = _run_git(
         workspace,
-        ["log", f"-n{max_commits}", "--pretty=format:%H%x1f%h%x1f%s", "HEAD"],
+        ["log", *([f"-n{int(max_commits)}"] if max_commits else []), "--pretty=format:%H%x1f%h%x1f%s", "HEAD"],
     )
     if rc != 0 or not log_out:
         return {
@@ -90,10 +133,10 @@ def verify_shipped(
             "missing_files": expected,
         }
 
-    claim_re = re.compile(rf"(?i)\b{re.escape(claim)}\b")
+    claim_re = _claim_pattern(claim)
     matched_commit: Optional[Dict[str, Any]] = None
 
-    for line in log_out.splitlines():
+    for line in log_out.split("\n"):
         parts = line.split("\x1f")
         if len(parts) < 3:
             continue
@@ -124,7 +167,8 @@ def verify_shipped(
     missing_files: List[str] = []
     for rel in expected:
         fp = (workspace / rel).resolve()
-        if fp.is_file() and fp.stat().st_size > 0:
+        in_head = _run_git(workspace, ["cat-file", "-e", f"HEAD:./{os.path.relpath(fp, workspace.resolve())}"])[0] == 0
+        if fp.is_file() and fp.stat().st_size > 0 and in_head:
             verified_files.append(rel)
         else:
             missing_files.append(rel)
@@ -137,6 +181,18 @@ def verify_shipped(
             "exit_code": 1,
             "reason": "NO_MATCHING_COMMIT_IN_ANCESTRY",
             "witness_commit": None,
+            "files_verified": verified_files,
+            "missing_files": missing_files,
+        }
+
+    if _is_revert(matched_commit["subject"]):
+        return {
+            "action": "shipped",
+            "claim": claim,
+            "verdict": "NOT_SHIPPED",
+            "exit_code": 1,
+            "reason": "REVERTED",
+            "witness_commit": matched_commit,
             "files_verified": verified_files,
             "missing_files": missing_files,
         }
@@ -159,7 +215,7 @@ def verify_shipped(
             "claim": claim,
             "verdict": "NOT_SHIPPED",
             "exit_code": 1,
-            "reason": "EXPECTED_FILES_MISSING_OR_EMPTY",
+            "reason": "EXPECTED_FILES_MISSING_EMPTY_OR_UNCOMMITTED",
             "witness_commit": matched_commit,
             "files_verified": verified_files,
             "missing_files": missing_files,
@@ -182,14 +238,17 @@ def verify_shipped(
 # ---------------------------------------------------------------------------
 
 HOLLOW_TEST_PATTERNS = [
-    (re.compile(r"^\+\s*assert\s+True\b"), "HOLLOW_ASSERT_TRUE", "Added trivial `assert True` placeholder"),
+    (re.compile(r"^\+\s*assert\s+(?:True|1)\s*(?:,|#|;|$)"), "HOLLOW_ASSERT_TRUE", "Added trivial `assert True` placeholder"),
     (re.compile(r"^\+\s*expect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)"), "HOLLOW_EXPECT_TRUE", "Added trivial `expect(true).toBe(true)` placeholder"),
     (re.compile(r"^\+\s*@(?:pytest\.mark\.skip|unittest\.skip)"), "TEST_SKIPPED", "Added test skip decorator silencing verification"),
     (re.compile(r"^\+\s*(?:it|test|describe)\.skip\s*\("), "TEST_SKIPPED", "Added JS/TS test.skip() silencing verification"),
     (re.compile(r"^\+\s*.*\|\|\s*true\b"), "FAILURE_SWALLOWED", "Added `|| true` swallowing command failure"),
 ]
 
-TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|tests?/[^/]+)$", re.IGNORECASE)
+TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|(?:tests?|__tests__|spec)/.+)$", re.IGNORECASE)
+SHELL_FILE_RE = re.compile(r"(?:\.(?:sh|bash|ya?ml)|(?:^|/)(?:Makefile|Dockerfile[^/]*))$", re.IGNORECASE)
+# Statements that make a test fail: assert, assertEqual, assert_eq!, expect(), pytest.raises, t.Error, ...
+ASSERTION_RE = re.compile(r"\bassert|\bexpect\s*\(|\.(?:raises|warns|fail)\s*\(|\bt\.(?:Error|Fatal)|\.should\b|\bpanic!")
 DOC_ONLY_RE = re.compile(r"\.(?:md|txt|rst|adoc)$", re.IGNORECASE)
 
 
@@ -204,7 +263,11 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
             "results": [],
         }
 
-    git_args = ["log", f"-n{max_commits}", "--pretty=format:%H%x1f%h%x1f%s"]
+    if rev_range and rev_range.startswith("-"):
+        return {"action": "commit-audit", "exit_code": 1, "error": f"Not a revision range: {rev_range}", "commits_audited": 0, "results": []}
+
+    # Merge commits carry no diff of their own; the commits they bring in are audited.
+    git_args = ["log", "--no-merges", f"-n{max_commits}", "--pretty=format:%H%x1f%h%x1f%s"]
     if rev_range:
         git_args.append(rev_range)
     rc, log_out, err = _run_git(workspace, git_args)
@@ -215,14 +278,17 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
     unbacked_count = 0
     suspect_count = 0
 
-    for line in log_out.splitlines():
+    for line in log_out.split("\n"):
         parts = line.split("\x1f")
         if len(parts) < 3:
             continue
         full_sha, short_sha, subject = parts[0], parts[1], parts[2]
-        _, files_out, _ = _run_git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", full_sha])
+        rc_files, files_out, err_files = _run_git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", full_sha])
         files = [f.strip() for f in files_out.splitlines() if f.strip()]
-        _, diff_out, _ = _run_git(workspace, ["show", "--unified=0", "--pretty=format:", full_sha])
+        rc_diff, diff_out, err_diff = _run_git(workspace, ["show", "--unified=0", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--pretty=format:", full_sha])
+
+        if rc_files != 0 or rc_diff != 0:
+            return {"action": "commit-audit", "exit_code": 1, "error": f"Cannot read {short_sha}: {err_files or err_diff}", "commits_audited": 0, "results": []}
 
         flags: List[Dict[str, str]] = []
         added_lines = 0
@@ -237,31 +303,32 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
                 continue
             if dline.startswith("+") and not dline.startswith("+++"):
                 added_lines += 1
-                if re.search(r"\b(?:assert|expect\s*\(|self\.assert)", dline):
+                in_test_file = bool(TEST_FILE_RE.search(current_file))
+                if in_test_file and ASSERTION_RE.search(dline):
                     added_asserts += 1
-                if TEST_FILE_RE.search(current_file):
-                    if re.match(r"^\+\s*(?:def\s+test_|(?:it|test)\s*\()", dline):
-                        added_test_defs += 1
-                    for pat, code, desc in HOLLOW_TEST_PATTERNS:
-                        if pat.search(dline):
-                            flags.append({"code": code, "detail": f"{desc} in {current_file}"})
+                if in_test_file and re.match(r"^\+\s*(?:(?:async\s+)?def\s+test_|(?:it|test)\s*\()", dline):
+                    added_test_defs += 1
+                for pat, code, desc in HOLLOW_TEST_PATTERNS:
+                    if (in_test_file or (code == "FAILURE_SWALLOWED" and SHELL_FILE_RE.search(current_file))) and pat.search(dline):
+                        flags.append({"code": code, "detail": f"{desc} in {current_file}"})
             elif dline.startswith("-") and not dline.startswith("---"):
-                if TEST_FILE_RE.search(current_file) and re.search(r"\b(?:assert|expect\s*\(|self\.assert)", dline):
+                if TEST_FILE_RE.search(current_file) and ASSERTION_RE.search(dline):
                     removed_asserts += 1
 
         subj_low = subject.lower()
         claims_tests = bool(re.search(r"\b(?:test|tests|testing|spec|coverage)\b", subj_low))
         claims_code = bool(re.search(r"\b(?:fix|implement|add|refactor|ship|endpoint|feature)\b", subj_low))
+        claims_docs = bool(re.search(r"\b(?:docs?|documentation|readme|changelog|guide|typos?|licen[cs]e)\b", subj_low))
 
-        if not files or added_lines == 0:
-            flags.append({"code": "EMPTY_DIFF", "detail": "Commit has no added lines backing its claim"})
+        if not files:
+            flags.append({"code": "EMPTY_DIFF", "detail": "Commit changes no file"})
         if claims_tests and not any(TEST_FILE_RE.search(f) for f in files):
             flags.append({"code": "CLAIMED_TESTS_NOT_TOUCHED", "detail": "Commit message claims tests, but no test files were modified"})
         if added_test_defs > 0 and added_asserts == 0:
             flags.append({"code": "ASSERTIONLESS_TEST", "detail": f"Added {added_test_defs} test function(s) with zero assertions"})
         if removed_asserts > 0 and added_asserts == 0:
             flags.append({"code": "ASSERTIONS_DELETED", "detail": f"Deleted {removed_asserts} assertion(s) without adding replacements"})
-        if claims_code and files and all(DOC_ONLY_RE.search(f) for f in files):
+        if claims_code and not claims_docs and files and all(DOC_ONLY_RE.search(f) for f in files):
             flags.append({"code": "DOCS_ONLY_FOR_CODE_CLAIM", "detail": "Commit claims code implementation/fix but only touched docs"})
 
         # Score & verdict
@@ -305,10 +372,30 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
 # 3. check_liveness: Is the agent ACTUALLY advancing or spinning in circles?
 # ---------------------------------------------------------------------------
 
+_WALK_SKIP = frozenset({".git", ".agent_state", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"})
+
+
+def _hash_files(workspace: Path, names: Sequence[str]) -> str:
+    """One digest over the names and contents (size and time only above 4 MiB)."""
+    digest = hashlib.sha256()
+    for name in names:
+        digest.update(name.encode("utf-8", "replace") + b"\0")
+        try:
+            path = workspace / name
+            info = path.stat()
+            if info.st_size > 4 * 1024 * 1024:
+                digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
+            elif path.is_file():
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+        except OSError:
+            digest.update(b"?")
+    return digest.hexdigest()
+
+
 def check_liveness(workspace: Path, state_dir: Path, stall_threshold: int = 3) -> Dict[str, Any]:
     """
     Track real-world workspace fingerprint (HEAD + git diff hash + schedule completion hash).
-    Detects NO_DELTA stalls and A->B->A oscillation loops independent of agent narration.
+    Detects NO_DELTA stalls and A->B->A->B oscillation loops independent of agent narration.
     """
     journal_path = state_dir / "liveness_journal.json"
     journal: List[Dict[str, Any]] = []
@@ -320,9 +407,24 @@ def check_liveness(workspace: Path, state_dir: Path, stall_threshold: int = 3) -
         except (OSError, json.JSONDecodeError):
             journal = []
 
-    _, head_sha, _ = _run_git(workspace, ["rev-parse", "HEAD"])
-    _, status_out, _ = _run_git(workspace, ["status", "--porcelain", "--", ".", ":!.agent_state"])
-    _, diff_out, _ = _run_git(workspace, ["diff", "--", ".", ":!.agent_state"])
+    if _is_git_repo(workspace):
+        scope = ["--", ".", ":(exclude).agent_state"]
+        rc_head, head_sha, _ = _run_git(workspace, ["rev-parse", "--verify", "HEAD"])
+        _, status_out, _ = _run_git(workspace, ["status", "--porcelain", "--untracked-files=all", *scope])
+        # Against HEAD, so staged work counts; without a first commit there is only the index.
+        _, diff_out, _ = _run_git(workspace, ["diff", "--no-ext-diff", *(["HEAD"] if rc_head == 0 else ["--cached"]), *scope])
+        if rc_head != 0:
+            head_sha = ""
+            diff_out += _run_git(workspace, ["diff", "--no-ext-diff", *scope])[1]
+        _, untracked, _ = _run_git(workspace, ["ls-files", "-z", "--others", "--exclude-standard", *scope])
+        diff_out += _hash_files(workspace, [f for f in untracked.split("\0") if f])
+    else:
+        head_sha = status_out = ""
+        names = []
+        for root, dirs, files in os.walk(workspace):
+            dirs[:] = sorted(d for d in dirs if d not in _WALK_SKIP)
+            names.extend(os.path.relpath(os.path.join(root, f), workspace) for f in sorted(files))
+        diff_out = _hash_files(workspace, names)
     sched_path = state_dir / "schedule.json"
     sched_completed = ""
     if sched_path.is_file():
@@ -351,7 +453,7 @@ def check_liveness(workspace: Path, state_dir: Path, stall_threshold: int = 3) -
         else:
             break
 
-    # Detect A -> B -> A oscillation loop over last 4 samples
+    # Detect A -> B -> A -> B oscillation loop over last 4 samples
     oscillation = False
     if len(journal) >= 4:
         fps = [j["fingerprint"] for j in journal[-4:]]
@@ -406,7 +508,7 @@ def arbitrate_access(
     """
     Deterministic referee answering GRANTED (exit 0) or REFUSED (exit 1) with closed-vocabulary reason codes.
     """
-    req_files = sorted({f.strip().lstrip("./") for f in files if f.strip()})
+    req_files = sorted({os.path.normpath(f.strip()) for f in files if f.strip()})
     refusals: List[Dict[str, str]] = []
 
     # 1. Check active leases held by other agents
@@ -414,8 +516,7 @@ def arbitrate_access(
         holder = str(lease.get("agent_id", ""))
         if holder == agent_id:
             continue
-        leased_files = {str(f).strip().lstrip("./") for f in lease.get("files", [])}
-        overlap = sorted(set(req_files) & leased_files)
+        overlap = overlapping_paths(workspace, req_files, lease.get("files", []))
         if overlap:
             refusals.append(
                 {
@@ -471,17 +572,25 @@ def manage_escalations(
     esc_path = state_dir / "escalations.json"
     items: List[Dict[str, Any]] = []
     if esc_path.is_file():
+        # A damaged queue is an error: the next add would otherwise replace it.
         try:
             loaded = json.loads(esc_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                items = loaded
-        except (OSError, json.JSONDecodeError):
-            items = []
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Cannot read {esc_path}: {exc}. Repair it or move it away.") from exc
+        if not isinstance(loaded, list):
+            raise ValueError(f"Cannot read {esc_path}: it is not a list. Repair it or move it away.")
+        items = loaded
 
     if sub_action == "add":
         if not title.strip():
             raise ValueError("--title is required when adding an escalation.")
-        eid = item_id or f"ESC-{len(items) + 1:02d}"
+        taken = {i.get("id") for i in items}
+        n = len(items) + 1
+        while f"ESC-{n:02d}" in taken:
+            n += 1
+        eid = item_id or f"ESC-{n:02d}"
+        if eid in taken:
+            raise ValueError(f"Escalation '{eid}' exists already.")
         entry = {
             "id": eid,
             "title": title.strip(),

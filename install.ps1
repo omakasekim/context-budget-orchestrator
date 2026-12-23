@@ -22,6 +22,14 @@ $DataHome = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 
 $ConfigHome = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $HOME ".config" }
 $InstallRoot = Join-Path $DataHome "agent-skills\$SkillName"
 
+# Running from an installed copy: that folder is the source, so it must not be removed first.
+$ScriptItem = Get-Item -LiteralPath $ScriptDir
+if ($ScriptItem.LinkType -and $ScriptItem.Target) { $ScriptDir = @($ScriptItem.Target)[0] }
+function Test-IsSource([string]$TargetPath) {
+  (Test-Path -LiteralPath $TargetPath) -and -not (Get-Item -LiteralPath $TargetPath).LinkType -and
+    ((Resolve-Path -LiteralPath $TargetPath).Path -eq (Resolve-Path -LiteralPath $ScriptDir).Path)
+}
+
 $Targets = @(
   (Join-Path $HOME ".claude\skills\$SkillName"),
   (Join-Path $HOME ".gemini\skills\$SkillName"),
@@ -42,7 +50,7 @@ function Remove-SafePath([string]$TargetPath) {
 
 function Copy-SkillPayload([string]$Dest) {
   New-Item -ItemType Directory -Force -Path (Join-Path $Dest "scripts"), (Join-Path $Dest "references") | Out-Null
-  foreach ($f in @("SKILL.md", "README.md", "README.ko.md", "README.zh.md", "README.es.md", "LICENSE", "install.sh", "install.ps1")) {
+  foreach ($f in @("SKILL.md", "README.md", "README.ko.md", "README.zh.md", "README.es.md", "CHANGELOG.md", "LICENSE", "install.sh", "install.ps1")) {
     $src = Join-Path $ScriptDir $f
     if (Test-Path -LiteralPath $src) {
       Copy-Item -LiteralPath $src -Destination (Join-Path $Dest $f) -Force
@@ -88,6 +96,7 @@ if ($Project -ne "") {
   $ProjAbs = (Resolve-Path $Project).Path
   foreach ($rel in @(".agents\skills\$SkillName", ".github\skills\$SkillName")) {
     $dest = Join-Path $ProjAbs $rel
+    if (Test-IsSource $dest) { continue }
     Remove-SafePath $dest
     Copy-SkillPayload $dest
     Write-Host "  installed: $dest"
@@ -99,12 +108,15 @@ if ($Project -ne "") {
 }
 
 Write-Host "Installing $SkillName across all supported harnesses..."
-Remove-SafePath $InstallRoot
-Copy-SkillPayload $InstallRoot
+if (-not (Test-IsSource $InstallRoot)) {
+  Remove-SafePath $InstallRoot
+  Copy-SkillPayload $InstallRoot
+}
 
 foreach ($t in $Targets) {
   $parent = Split-Path -Parent $t
   New-Item -ItemType Directory -Force -Path $parent | Out-Null
+  if (Test-IsSource $t) { continue }
   Remove-SafePath $t
   if ($Copy) {
     Copy-SkillPayload $t

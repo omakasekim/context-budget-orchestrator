@@ -1,5 +1,43 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed, please check your scripts
+- Exit codes now carry the verdict: `exec-task` ends with the exit code of the command (124 on timeout), `verify-handoff` with 1 when blocked, `gate-check` with 1 on `HALT_AND_HANDOFF`. All three always returned 0.
+- `memory --action list` and `query` show every kind by default, not only `research`.
+
+### Fixed: wrong results
+- Feature selector: the arrow keys cancelled the menu in a real terminal, because the escape sequence was swallowed by the text buffer and read as Esc.
+- Context windows of Claude models from 4.6 on are 1M tokens, not 200,000: a session at 136,000 tokens was told to stop. `inspect-session` and the hook take the model from the transcript when none is given.
+- `gate-check`, `save-worklog` and `status` ignored `--model` once a plan existed and used the window of the planned model.
+- `auto-plan` dropped an import whenever the importing file had fewer imports than the imported one, so files were scheduled before their dependencies. It now orders by the import graph and reports cycles. It also finds `src/` layouts, script-folder imports, `import './x'`, `import('./x')` and names such as `user.service.ts`.
+- Splitting a task with several files could leave a part far above the safe ceiling.
+- `verify-handoff` skipped the first file of `git status`, files in new folders and names with spaces or non-ASCII letters, and reported `READY` for `--files` that do not exist. A line of seven `=` is no longer a merge conflict.
+- `verify shipped` accepted reverted work and files that were never committed, looked at 20 commits only, and could not match claims such as `#12`.
+- `verify commit-audit` called merges, deletions and documentation commits unbacked, and depended on the user's git diff settings.
+- `verify liveness` reported a stall while untracked or staged files were changing, and always outside git.
+- Leases and `arbitrate` compared paths as text: `./a.py` and `a.py` did not collide, `.github/x` and `github/x` did. `arbitrate` without files was granted.
+- `inspect-session` could pick a memory note, a tool result or a subagent log as the session, and did not read Codex rollout files.
+- `save-worklog` without `--used-tokens` recorded 0 tokens and `GREEN`; it now measures, or says "not measured".
+- A new plan inherited "completed" for reused ids such as `mod_1`, and replaced an unfinished plan without a copy.
+- Audit: `yaml.load(..., Loader=SafeLoader)` and `regex.exec()` were reported; `.env` files, keys in comments and `sk-ant-`/`sk-proj-` keys were not. Eight CWEs were filed under the wrong OWASP category, and unknown ones under a made-up mapping. OpenAPI: `$ref`, path-level parameters, optional security, non-JSON bodies and Swagger 2 `schemes`.
+
+### Fixed: safety
+- A damaged `schedule.json`, `leases.json` or `escalations.json` is an error. It was treated as empty and overwritten by the next command. State files are written atomically.
+- Two agents could claim the same file at the same moment (3 of 12 rounds with 8 processes). Commands that change shared state now run under a lock. A lease can only be released by its holder.
+- `exec-task --timeout` did not stop child processes and could wait for them for ever; output that is not UTF-8 crashed it.
+- A finding could show part of a secret when the 140-character cut fell inside it. A minified line of 1 MB kept the scan busy for more than three minutes.
+- `delegate` wrote its brief outside `.agent_state` for ids with `../`, did not quote paths in the dispatch command, and told the subagent to call an engine path that does not exist in the project.
+- Generated ids (`MEM-03`, `ADR-02`) could replace an existing entry.
+- `install.sh` run from an installed copy deleted itself. `install.ps1` has the same guard (not run: no PowerShell on the test machine).
+- The hook answers instead of crashing on malformed input.
+
+### Added
+- `audit --fail-on <severity>` for CI, `verify-handoff --timeout`.
+
+### Tests
+- 35 new tests. They run with a temporary home folder and no longer read the transcripts of whoever runs them. The expected window of `claude-sonnet-4-6` was corrected to 1M.
+
 ## [3.5.0] - 2026-12-22
 
 ### Fixed

@@ -13,7 +13,7 @@ Skill path: `~/.claude/skills/context-budget-orchestrator`
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.claude/skills/context-budget-orchestrator/scripts/hook_adapter.py --model claude-sonnet-4-6"
+            "command": "python3 ~/.claude/skills/context-budget-orchestrator/scripts/hook_adapter.py"
           }
         ]
       }
@@ -21,6 +21,8 @@ Skill path: `~/.claude/skills/context-budget-orchestrator`
   }
 }
 ```
+
+The hook reads the model from the transcript. Add `--model` or `--limit` only to override it. If anything goes wrong it answers `"continue": true` and never blocks the tool call.
 
 ## 2. Gemini CLI (`~/.gemini/settings.json`)
 Skill path: `~/.gemini/skills/context-budget-orchestrator`

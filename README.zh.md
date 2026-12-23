@@ -10,10 +10,10 @@
 
 一款**零外部依赖、零冗余、跨平台通用的 AI 编排技能（Agent Skill）**，专为持续数分钟至数小时的复杂研发与研究任务设计，全面兼容 **Claude Code、Gemini CLI、OpenAI Codex CLI、GitHub Copilot CLI、OpenClaw、OpenCode、DeepSeek Harness（`dsh`）与 xAI Grok CLI**。
 
-## 六大核心能力（极致精简，拒绝冗余）
+## 核心能力
 
 1. **主题研究与信息组织（`memory` + `record-decision`）** — 将调研结论、来源链接、标签、架构决策（ADR）和失败教训以结构化节点存入类型化上下文图（`.agent_state/context_graph.json`），并与任务和文件自动关联。
-2. **代码编写与受控执行（`exec-task` + `compress-output`）** — 执行编译与测试命令时自动压缩 70%–95% 的冗余日志，保留报错堆栈与 `file:line` 锚点，防止工具输出撑爆上下文窗口。
+2. **代码编写与受控执行（`exec-task` + `compress-output`）** — 执行编译与测试命令；超过 `--max-lines`（默认 80 行）的日志只保留开头、结尾和不重复的报错/警告行。实测：1,375 行的 `git log -p` 估算 token 减少 93%，143 行的软件包列表减少 78%；较短的日志保持原样。`exec-task` 以所执行命令的退出码结束，超时为 124。
 3. **专业子智能体委派（`delegate` + `lease`）** — 面向 `researcher`、`architect`、`implementer`、`reviewer`、`verifier` 等专职角色生成按预算剪枝的任务简报，自动加锁（TTL 文件冲突锁）并输出 8 大框架的直接调度命令。
 4. **跨会话持久化图记忆（`context_graph.json` + `query-graph` + `resume-context`）** — 告别线性膨胀的纯文本日志：冷启动恢复时仅按依赖图提取下一任务必需的上游子图（支持 `--token-budget` 硬上限），同时自动检测 Git 漂移并记录交接轮次（Epoch）。
 5. **海量技能库的零膨胀路由（`discover-skills`）** — 仅扫描各 CLI 技能目录中 `SKILL.md` 的 YAML 元数据（`name` / `description`），无需把几十个完整技能塞进上下文即可精准匹配当前任务所需的 1–2 个辅助技能。
@@ -44,7 +44,7 @@ bash install.sh
 ```
 
 ```bash
-bash install.sh --doctor      # 检查 Python 3.9+、6 个框架安装路径并运行完整测试套件
+bash install.sh --doctor      # 检查 Python 3.9+、8 个安装路径并运行完整测试套件
 bash install.sh --project .   # 直接安装到当前仓库的 .agents/skills/ 与 .github/skills/
 bash install.sh --copy        # 使用复制模式替代符号链接
 bash install.sh --uninstall   # 一键卸载全部全局链接与文件

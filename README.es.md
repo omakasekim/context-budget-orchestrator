@@ -10,10 +10,10 @@
 
 Una **Agent Skill universal, sin dependencias externas y libre de sobrecarga**, diseñada para orquestar proyectos complejos de ingeniería e investigación (de minutos a horas) en **Claude Code, Gemini CLI, OpenAI Codex CLI, GitHub Copilot CLI, OpenClaw, OpenCode, DeepSeek Harness (`dsh`) y xAI Grok CLI**.
 
-## Seis Pilares — Cero Sobrecarga
+## Qué cubre
 
 1. **Investigar y organizar información (`memory` + `record-decision`)** — Almacena hallazgos, fuentes, etiquetas, decisiones de arquitectura (ADR) e intentos fallidos dentro de un grafo tipado persistente (`.agent_state/context_graph.json`) vinculado a tareas y archivos.
-2. **Escribir y ejecutar código verificado (`exec-task` + `compress-output`)** — Ejecuta compilaciones y pruebas comprimiendo automáticamente entre un 70% y un 95% de los registros ruidosos, conservando errores y líneas `archivo:línea` para evitar el deterioro del contexto.
+2. **Escribir y ejecutar código verificado (`exec-task` + `compress-output`)** — Ejecuta compilaciones y pruebas; de un registro de más de `--max-lines` líneas (80 por defecto) conserva el principio, el final y las líneas de error o aviso distintas. Medido: 93% menos tokens estimados en un `git log -p` de 1.375 líneas y 78% en una lista de paquetes de 143; un registro más corto queda igual. `exec-task` termina con el código de salida del comando, o 124 si se agota el tiempo.
 3. **Delegar a subagentes especializados (`delegate` + `lease`)** — Genera briefs acotados por presupuesto de tokens para roles de `researcher`, `architect`, `implementer`, `reviewer` y `verifier`, con bloqueos atómicos TTL contra conflictos de archivos y comandos listos para los 8 entornos.
 4. **Memoria en grafo para proyectos de larga duración (`context_graph.json` + `query-graph` + `resume-context`)** — Al reanudar una nueva sesión, carga únicamente el subgrafo relevante (con límite opcional `--token-budget`), detecta cambios externos en Git y mantiene el seguimiento de épocas de relevo.
 5. **Enrutamiento ligero para ecosistemas extensos de skills (`discover-skills`)** — Escanea solo el encabezado YAML (`name` y `description`) de cada `SKILL.md` instalado para seleccionar las 1–2 skills necesarias sin inflar el contexto.
@@ -44,7 +44,7 @@ bash install.sh
 ```
 
 ```bash
-bash install.sh --doctor      # Verifica Python 3.9+, las 6 rutas globales y ejecuta los tests
+bash install.sh --doctor      # Verifica Python 3.9+, las 8 rutas globales y ejecuta los tests
 bash install.sh --project .   # Instala en ./.agents/skills/ y ./.github/skills/ del proyecto
 bash install.sh --copy        # Copia los archivos en lugar de crear enlaces simbólicos
 bash install.sh --uninstall   # Elimina limpiamente todas las rutas globales instaladas

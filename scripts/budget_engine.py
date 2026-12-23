@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-context-budget-orchestrator v3.0 (Universal Multi-Harness Flagship Edition)
+context-budget-orchestrator
 Zero-dependency Context Budget, Typed Memory Graph, Subagent Delegation, Skill Router & Execution Engine.
 
 Requires Python 3.9+ standard library only (automatically upgrades to `tiktoken` if installed).
@@ -12,16 +12,22 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime
 import json
 import math
 import os
+import posixpath
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
-from pathlib import Path
+import zlib
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # Optional tiktoken support with zero hard dependency
@@ -59,9 +65,17 @@ IGNORED_DIRS = frozenset(
 )
 
 MODEL_CONTEXT_WINDOWS: Dict[str, int] = {
-    # Anthropic Claude
-    "claude-opus-4-6": 200_000,
-    "claude-sonnet-4-6": 200_000,
+    # Anthropic Claude (platform.claude.com/docs/en/models/overview, read 2026-12-24)
+    "claude-fable-5": 1_000_000,
+    "claude-mythos-5": 1_000_000,
+    "claude-opus-5": 1_000_000,
+    "claude-sonnet-5": 1_000_000,
+    "claude-haiku-5": 1_000_000,
+    "claude-opus-4-8": 1_000_000,
+    "claude-opus-4-7": 1_000_000,
+    "claude-opus-4-6": 1_000_000,
+    "claude-sonnet-4-6": 1_000_000,
+    "claude-opus-4": 200_000,
     "claude-haiku-4-5": 200_000,
     "claude-opus-4-1": 200_000,
     "claude-sonnet-4-5": 200_000,
@@ -124,16 +138,18 @@ HARNESS_DISPATCH_TEMPLATES: Dict[str, str] = {
     "gemini": 'gemini -p "$(cat {brief_file})"',
     "codex": 'codex exec "$(cat {brief_file})"',
     "opencode": 'opencode run "$(cat {brief_file})"',
-    "openclaw": 'openclaw agent run --prompt-file "{brief_file}"',
+    "openclaw": 'openclaw agent run --prompt-file {brief_file}',
     "copilot": 'gh copilot -p "$(cat {brief_file})"',
-    "deepseek": 'dsh run --prompt-file "{brief_file}"',
+    "deepseek": 'dsh run --prompt-file {brief_file}',
     "grok": 'grok -p "$(cat {brief_file})"',
 }
 
 TOKEN_PATTERN = re.compile(r"\w+|[^\w\s]|\n")
-SESSION_EXTENSIONS = frozenset({".jsonl", ".json", ".log", ".md", ".txt"})
+SESSION_EXTENSIONS = frozenset({".jsonl", ".json", ".log"})
+# Folders inside a harness's session store that hold something other than the main transcript.
+NON_TRANSCRIPT_DIRS = frozenset({"memory", "tool-results", "subagents"})
 CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"})
-CONFLICT_MARKER_RE = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.MULTILINE)
+CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<< |>>>>>>> )", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -165,10 +181,12 @@ def resolve_context_limit(model: Optional[str], limit_override: Optional[int] = 
         # Strip OpenCode / OpenClaw / OpenRouter provider prefix e.g. "deepseek/deepseek-v4"
         if "/" in normalized:
             normalized = normalized.rsplit("/", 1)[-1]
+        if "claude" in normalized:
+            normalized = normalized.replace(".", "-")  # OpenRouter writes claude-opus-4.6
         if normalized in MODEL_CONTEXT_WINDOWS:
             return MODEL_CONTEXT_WINDOWS[normalized]
         for key in sorted(MODEL_CONTEXT_WINDOWS.keys(), key=len, reverse=True):
-            if normalized.startswith(key) or key in normalized:
+            if re.search(rf"(?<![a-z0-9]){re.escape(key)}", normalized):
                 return MODEL_CONTEXT_WINDOWS[key]
 
     return DEFAULT_CONTEXT_LIMIT
@@ -303,7 +321,7 @@ def discover_active_transcript(explicit_transcript: Optional[str] = None) -> Tup
         if not base_dir.is_dir():
             continue
         for root, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and d not in NON_TRANSCRIPT_DIRS]
             for fname in files:
                 fpath = Path(root) / fname
                 if fpath.suffix.lower() not in SESSION_EXTENSIONS:
@@ -325,7 +343,12 @@ def _extract_usage_tokens(obj: Any) -> Optional[int]:
     if not isinstance(obj, dict):
         return None
 
+    payload = obj.get("payload")
+    info = payload.get("info") if isinstance(payload, dict) else None
     candidates = [
+        # Codex rollout: the last request is what fills the window; total_token_usage is the
+        # running sum over the session and can be many times the window.
+        info.get("last_token_usage") if isinstance(info, dict) else None,
         obj.get("usage"),
         obj.get("usageMetadata"),
         (obj.get("message") or {}).get("usage") if isinstance(obj.get("message"), dict) else None,
@@ -334,6 +357,9 @@ def _extract_usage_tokens(obj: Any) -> Optional[int]:
     for usage in candidates:
         if not isinstance(usage, dict):
             continue
+        if "total_tokens" in usage and "cached_input_tokens" in usage:
+            if int(usage["total_tokens"] or 0) > 0:
+                return int(usage["total_tokens"])
         if "input_tokens" in usage:
             total = (
                 int(usage.get("input_tokens") or 0)
@@ -423,7 +449,7 @@ def _block_text(block: Any) -> str:
         return block
     if isinstance(block, dict):
         btype = block.get("type")
-        if btype == "text" and isinstance(block.get("text"), str):
+        if btype in ("text", "input_text", "output_text") and isinstance(block.get("text"), str):
             return block["text"]
         if btype == "thinking" and isinstance(block.get("thinking"), str):
             return block["thinking"]
@@ -488,6 +514,7 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
     file_edit_counts: Dict[str, int] = {}
     failed_cmd_counts: Dict[str, int] = {}
     parsed_records = 0
+    transcript_model: Optional[str] = None
 
     def note_tool_output(text: str, is_error: bool) -> None:
         if is_error or any(err in text.lower() for err in _ERROR_MARKERS):
@@ -500,10 +527,23 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
         if usage_val is not None:
             last_reported_usage = usage_val
 
-        msg = rec.get("message") if isinstance(rec.get("message"), dict) else rec
-        role = str(msg.get("role") or rec.get("type") or "").lower()
+        payload = rec.get("payload")
+        if isinstance(rec.get("message"), dict):
+            msg = rec["message"]
+        elif isinstance(payload, dict):  # Codex rollout: {"type": "response_item", "payload": {...}}
+            msg = payload
+        else:
+            msg = rec
+        if isinstance(msg.get("model"), str) and not msg["model"].startswith("<"):
+            transcript_model = msg["model"]
+        role = str(msg.get("role") or msg.get("type") or rec.get("type") or "").lower()
         content = msg.get("content", "")
-        record_is_tool = "tool" in role or rec.get("type") in ("tool_result", "function_response")
+        if role == "function_call_output":
+            content = msg.get("output", "")
+        elif role == "function_call":
+            content = msg.get("arguments", "")
+            role = "assistant"
+        record_is_tool = "tool" in role or role in _TOOL_RESULT_BLOCK_TYPES or rec.get("type") in ("tool_result", "function_response")
         if role == "system":
             bucket = "system"
         elif role in ("assistant", "model"):
@@ -519,7 +559,10 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
                     inner = block.get("content", block.get("output", ""))
                     tok, text = _content_tokens(inner, model)
                     breakdown["tool_output"] += tok
-                    note_tool_output(text, bool(block.get("is_error")))
+                    # These blocks say themselves whether the call failed; the word "failed" in
+                    # a file that was read is not a failure.
+                    if block.get("is_error"):
+                        note_tool_output(text, True)
                 else:
                     tok, _ = _content_tokens([block], model)
                     breakdown[bucket] += tok
@@ -574,6 +617,7 @@ def analyze_transcript(transcript_path: Path, model: Optional[str] = None) -> Di
         "estimator": estimator,
         "telemetry_mode": telemetry_mode,
         "provider_reported_tokens": last_reported_usage,
+        "model": transcript_model,
         "breakdown": breakdown,
         "rot_alerts": rot_alerts,
     }
@@ -618,7 +662,6 @@ def _flatten_files_arg(raw_files: Optional[List[Any]]) -> List[str]:
 # ---------------------------------------------------------------------------
 
 def cmd_inspect_session(args: argparse.Namespace) -> Dict[str, Any]:
-    context_limit = resolve_context_limit(args.model, args.limit)
     transcript_path, source = discover_active_transcript(args.transcript)
 
     transcript_info: Dict[str, Any] = {
@@ -634,6 +677,9 @@ def cmd_inspect_session(args: argparse.Namespace) -> Dict[str, Any]:
             transcript_info = analyze_transcript(transcript_path, model=args.model)
         except OSError:
             pass
+    # Without --model, the transcript names the model that is really running.
+    model = args.model or transcript_info.get("model")
+    context_limit = resolve_context_limit(model, args.limit)
 
     files_tokens = 0
     files_measured = 0
@@ -653,7 +699,7 @@ def cmd_inspect_session(args: argparse.Namespace) -> Dict[str, Any]:
 
     result: Dict[str, Any] = {
         "engine_version": ENGINE_VERSION,
-        "model": args.model or "default",
+        "model": model or "default",
         "estimator": transcript_info["estimator"],
         "telemetry_mode": transcript_info["telemetry_mode"],
         "provider_reported_tokens": transcript_info["provider_reported_tokens"],
@@ -685,19 +731,97 @@ def _state_dir(workspace: Path) -> Path:
     return workspace / ".agent_state"
 
 
-def _load_json_file(path: Path) -> Optional[Dict[str, Any]]:
+def _load_json_file(path: Path, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """Read a JSON object. With strict=True a damaged file is an error: treating it as
+    missing would make the next save replace the user's data with an empty document."""
     if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+        problem = "it does not contain a JSON object"
+    except (OSError, ValueError) as exc:
+        problem = str(exc)
+    if strict:
+        raise ValueError(f"Cannot read {path}: {problem}. Repair it, restore a copy from archive/, or move it away.")
+    return None
+
+
+def _write_text_atomic(path: Path, text: str) -> Path:
+    """Write through a temporary file so a crash or a parallel reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return path
 
 
 def _save_json_file(path: Path, data: Dict[str, Any]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return path
+    return _write_text_atomic(path, json.dumps(data, indent=2) + "\n")
+
+
+@contextlib.contextmanager
+def _state_lock(workspace: Path):
+    """Exclusive lock over .agent_state, so read-check-write commands of parallel agents
+    run one after another. The operating system drops it when the process ends."""
+    sdir = _state_dir(workspace)
+    sdir.mkdir(parents=True, exist_ok=True)
+    with (sdir / ".lock").open("a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+
+
+def _unused_path(path: Path) -> Path:
+    """The path itself, or name_2, name_3, ... if it is taken: archives are never overwritten."""
+    candidate, n = path, 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem}_{n}{path.suffix}")
+        n += 1
+    return candidate
+
+
+def _next_id(prefix: str, items: Sequence[Dict[str, Any]]) -> str:
+    taken = {str(i.get("id")) for i in items}
+    n = len(items) + 1
+    while f"{prefix}-{n:02d}" in taken:
+        n += 1
+    return f"{prefix}-{n:02d}"
+
+
+def _planned_limit(model: Optional[str], limit: Optional[int], schedule: Dict[str, Any]) -> Optional[int]:
+    """Limit to use for a saved plan: --limit, else the plan's own limit, but only while the
+    model is still the one the plan was made for."""
+    if limit:
+        return limit
+    if model and model != schedule.get("model"):
+        return None
+    return schedule.get("context_limit")
 
 
 def _default_schedule(workspace: Path, model: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
@@ -731,7 +855,7 @@ def _default_schedule(workspace: Path, model: Optional[str] = None, limit: Optio
 
 
 def _load_schedule(workspace: Path) -> Optional[Dict[str, Any]]:
-    return _load_json_file(_state_dir(workspace) / "schedule.json")
+    return _load_json_file(_state_dir(workspace) / "schedule.json", strict=True)
 
 
 def _save_schedule(workspace: Path, schedule: Dict[str, Any]) -> Path:
@@ -739,7 +863,7 @@ def _save_schedule(workspace: Path, schedule: Dict[str, Any]) -> Path:
 
 
 def _load_leases(workspace: Path) -> Dict[str, Any]:
-    data = _load_json_file(_state_dir(workspace) / "leases.json")
+    data = _load_json_file(_state_dir(workspace) / "leases.json", strict=True)
     if not data or not isinstance(data.get("active_leases"), dict):
         return {"schema_version": 1, "active_leases": {}}
     now_ts = utc_now().timestamp()
@@ -846,94 +970,60 @@ def _split_oversized_task(
     files = list(task["files_to_read"])
     expected_out = int(task["expected_output_tokens"])
     base_deps = list(task["dependencies"])
-    raw_cap = max(1000, int(max_task_budget / OVERHEAD_MULTIPLIER))
+    # Tokens one part may hold before the overhead multiplier; 2 are kept back for rounding.
+    raw_cap = max(1000, int(max_task_budget / OVERHEAD_MULTIPLIER) - 2)
+    file_cap = max(500, int(raw_cap * 0.8))
+
+    # A unit is (files, tokens read, label). Small files share a unit, a file over the cap is
+    # read in several slices.
+    units: List[Tuple[List[str], int, str]] = []
+    bucket: List[str] = []
+    bucket_tokens = 0
+    for f in files:
+        ftok = per_file_tokens.get(f, 0)
+        if ftok > file_cap:
+            if bucket:
+                units.append((bucket, bucket_tokens, ""))
+                bucket, bucket_tokens = [], 0
+            slices = int(math.ceil(ftok / file_cap))
+            for k in range(1, slices + 1):
+                units.append(([f], int(math.ceil(ftok / slices)), f"slice {k}/{slices} of {f}"))
+        elif bucket and bucket_tokens + ftok > file_cap:
+            units.append((bucket, bucket_tokens, ""))
+            bucket, bucket_tokens = [f], ftok
+        else:
+            bucket.append(f)
+            bucket_tokens += ftok
+    if bucket:
+        units.append((bucket, bucket_tokens, ""))
+    while sum(raw_cap - tok for _, tok, _ in units) < expected_out or len(units) < 2:
+        units.append(([], 0, "output only" if files else ""))
+
+    # Spread the expected output evenly, but never beyond what a part has room for.
+    out_share = [0] * len(units)
+    remaining_out = expected_out
+    by_room = sorted(range(len(units)), key=lambda i: raw_cap - units[i][1])
+    for pos, i in enumerate(by_room):
+        share = min(raw_cap - units[i][1], int(math.ceil(remaining_out / (len(units) - pos))))
+        out_share[i] = share
+        remaining_out -= share
 
     chunks: List[Dict[str, Any]] = []
-
-    if files:
-        file_buckets: List[List[str]] = []
-        current_bucket: List[str] = []
-        current_tokens = 0
-        per_bucket_file_cap = max(500, int(raw_cap * 0.8))
-
-        for f in files:
-            ftok = per_file_tokens.get(f, 0)
-            if current_bucket and (current_tokens + ftok > per_bucket_file_cap):
-                file_buckets.append(current_bucket)
-                current_bucket = [f]
-                current_tokens = ftok
-            else:
-                current_bucket.append(f)
-                current_tokens += ftok
-        if current_bucket:
-            file_buckets.append(current_bucket)
-
-        total_raw = sum(per_file_tokens.values()) + expected_out
-        min_parts = max(2, int(math.ceil(total_raw / max(1, raw_cap))))
-        if len(file_buckets) == 1 and min_parts > 1:
-            part_file_tok = int(math.ceil(sum(per_file_tokens.values()) / min_parts))
-            part_out_tok = int(math.ceil(expected_out / min_parts))
-            for idx in range(1, min_parts + 1):
-                part_id = f"{tid}__part{idx}"
-                part_deps = base_deps if idx == 1 else [f"{tid}__part{idx - 1}"]
-                est = int(math.ceil((part_file_tok + part_out_tok) * OVERHEAD_MULTIPLIER))
-                chunks.append(
-                    {
-                        "id": part_id,
-                        "title": f"{title} (Part {idx}/{min_parts} — slice {files[0]})",
-                        "role": role,
-                        "files_to_read": list(files),
-                        "expected_output_tokens": part_out_tok,
-                        "file_tokens": part_file_tok,
-                        "estimated_tokens": est,
-                        "dependencies": part_deps,
-                        "split_from": tid,
-                        "status": "pending",
-                    }
-                )
-        else:
-            num_parts = len(file_buckets)
-            out_per_part = max(250, int(math.ceil(expected_out / max(1, num_parts))))
-            for idx, bucket in enumerate(file_buckets, start=1):
-                part_id = f"{tid}__part{idx}"
-                part_deps = base_deps if idx == 1 else [f"{tid}__part{idx - 1}"]
-                bucket_file_tok = sum(per_file_tokens.get(f, 0) for f in bucket)
-                est = int(math.ceil((bucket_file_tok + out_per_part) * OVERHEAD_MULTIPLIER))
-                chunks.append(
-                    {
-                        "id": part_id,
-                        "title": f"{title} (Part {idx}/{num_parts})",
-                        "role": role,
-                        "files_to_read": bucket,
-                        "expected_output_tokens": out_per_part,
-                        "file_tokens": bucket_file_tok,
-                        "estimated_tokens": est,
-                        "dependencies": part_deps,
-                        "split_from": tid,
-                        "status": "pending",
-                    }
-                )
-    else:
-        num_parts = max(2, int(math.ceil(expected_out / max(1, raw_cap))))
-        out_per_part = int(math.ceil(expected_out / num_parts))
-        for idx in range(1, num_parts + 1):
-            part_id = f"{tid}__part{idx}"
-            part_deps = base_deps if idx == 1 else [f"{tid}__part{idx - 1}"]
-            est = int(math.ceil(out_per_part * OVERHEAD_MULTIPLIER))
-            chunks.append(
-                {
-                    "id": part_id,
-                    "title": f"{title} (Part {idx}/{num_parts})",
-                    "role": role,
-                    "files_to_read": [],
-                    "expected_output_tokens": out_per_part,
-                    "file_tokens": 0,
-                    "estimated_tokens": est,
-                    "dependencies": part_deps,
-                    "split_from": tid,
-                    "status": "pending",
-                }
-            )
+    for idx, (part_files, part_tokens, label) in enumerate(units, start=1):
+        chunks.append(
+            {
+                "id": f"{tid}__part{idx}",
+                "title": f"{title} (Part {idx}/{len(units)}{', ' + label if label else ''})",
+                "role": role,
+                "files_to_read": list(part_files),
+                "expected_output_tokens": out_share[idx - 1],
+                "file_tokens": part_tokens,
+                "estimated_tokens": int(math.ceil((part_tokens + out_share[idx - 1]) * OVERHEAD_MULTIPLIER)),
+                "dependencies": base_deps if idx == 1 else [f"{tid}__part{idx - 1}"],
+                "split_from": tid,
+                "status": "pending",
+            }
+        )
 
     warning = (
         f"Task '{tid}' exceeded per-session safe budget ({max_task_budget} tokens) "
@@ -952,15 +1042,19 @@ def compute_parallel_waves(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     while remaining:
         wave_tasks: List[Dict[str, Any]] = []
         used_files: Set[str] = set()
+        used_parents: Set[str] = set()
         next_remaining: List[Dict[str, Any]] = []
 
         for t in remaining:
             deps_met = all(d in scheduled_ids for d in t.get("dependencies", []))
-            t_files = set(t.get("files_to_read", []))
-            file_conflict = bool(t_files & used_files)
+            t_files = {posixpath.normpath(str(f)) for f in t.get("files_to_read", [])}
+            t_parents = {str(parent) for f in t_files for parent in PurePosixPath(f).parents}
+            # Same file, a folder that contains a used file, or a file inside a used folder.
+            file_conflict = bool(t_files & used_files or t_files & used_parents or t_parents & used_files)
             if deps_met and (not file_conflict or not wave_tasks):
                 wave_tasks.append(t)
                 used_files.update(t_files)
+                used_parents.update(t_parents)
             else:
                 next_remaining.append(t)
 
@@ -1160,12 +1254,12 @@ def _save_context_graph(workspace: Path, graph: Dict[str, Any], archive: bool = 
     sdir.mkdir(parents=True, exist_ok=True)
     graph_path = sdir / "context_graph.json"
     serialized = json.dumps(graph, indent=2) + "\n"
-    graph_path.write_text(serialized, encoding="utf-8")
+    _write_text_atomic(graph_path, serialized)
     archive_path: Optional[Path] = None
     if archive:
         archive_dir = sdir / "archive"
         archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_path = archive_dir / f"context_graph_{utc_now_compact()}.json"
+        archive_path = _unused_path(archive_dir / f"context_graph_{utc_now_compact()}.json")
         archive_path.write_text(serialized, encoding="utf-8")
     return graph_path, archive_path
 
@@ -1175,7 +1269,11 @@ def _load_context_graph(workspace: Path) -> Optional[Dict[str, Any]]:
 
 
 def _safe_id(raw: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    clean = re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    # "a-1" and "a_1" must stay two nodes, so an id that lost information gets a checksum.
+    if re.search(r"[^A-Za-z0-9_:]", raw):
+        clean += f"_{zlib.crc32(raw.encode('utf-8')):08x}"
+    return clean
 
 
 def _safe_label(raw: str) -> str:
@@ -1223,7 +1321,7 @@ def render_dot_graph(graph: Dict[str, Any], only_node_ids: Optional[Set[str]] = 
             continue
         if only_node_ids is not None and n["id"] not in only_node_ids:
             continue
-        lbl = _safe_label(f"{n.get('task_id')}: {n.get('label')}")
+        lbl = _safe_label(f"{n.get('task_id')}: {n.get('label')}").replace("\\", "\\\\")
         lines.append(f'  "{_safe_id(n["id"])}" [label="{lbl}"];')
     for e in graph.get("edges", []):
         if e["relation"] != "DEPENDS_ON":
@@ -1446,6 +1544,29 @@ def _execute_plan(
 
     existing = _load_schedule(workspace) or _default_schedule(workspace, model, limit)
     now = utc_now_iso()
+
+    # Task ids such as mod_1 or fix_1 are reused by later plans. Completion belongs to the
+    # task, not to the id, so it is kept only where the title is unchanged.
+    new_titles = {t["id"]: t["title"] for t in expanded_tasks}
+    old_titles = {t.get("id"): t.get("title") for t in existing.get("tasks", [])}
+    stale = {tid for tid, title in old_titles.items() if tid in new_titles and new_titles[tid] != title}
+    already_done = set(existing.get("completed_task_ids", []))
+    dropped = [tid for tid, title in old_titles.items() if tid not in already_done and new_titles.get(tid) != title]
+    if dropped:
+        archived = _unused_path(_state_dir(workspace) / "archive" / f"schedule_{utc_now_compact()}.json")
+        _save_json_file(archived, existing)
+        warnings.append(
+            f"This plan replaces {len(dropped)} unfinished task(s) of the previous one "
+            f"({', '.join(map(str, dropped[:5]))}{', ...' if len(dropped) > 5 else ''}); the old plan is saved at {archived}."
+        )
+    if stale:
+        existing["completed_task_ids"] = [t for t in existing.get("completed_task_ids", []) if t not in stale]
+        existing["completed_records"] = [c for c in existing.get("completed_records", []) if c.get("task_id") not in stale]
+        existing["execution_receipts"] = [c for c in existing.get("execution_receipts", []) if c.get("task_id") not in stale]
+    for t in expanded_tasks:
+        if t["id"] in existing.get("completed_task_ids", []):
+            t["status"] = "completed"
+
     existing.update(
         {
             "schema_version": 3,
@@ -1507,65 +1628,122 @@ def cmd_plan_schedule(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
 
-def _extract_local_imports(fpath: Path, workspace: Path, known_rel_paths: Set[str]) -> Set[str]:
+_JS_EXTENSIONS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_JS_IMPORT_RE = re.compile(r"""\b(?:from|import|require)\s*\(?\s*['"](\.[^'"]+)['"]""")
+
+
+def _extract_local_imports(fpath: Path, workspace: Path, known_rel_paths: Set[str], scan_root: Path) -> Set[str]:
+    """Project files that this file imports, as workspace-relative paths."""
     deps: Set[str] = set()
     try:
         src = fpath.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return deps
+    own_rel = fpath.relative_to(workspace).as_posix()
 
-    rel_parent = fpath.parent
-    stem_to_rel = {Path(r).with_suffix("").as_posix(): r for r in known_rel_paths}
+    def rel_of(path: Path) -> Optional[str]:
+        try:
+            return path.resolve().relative_to(workspace).as_posix()
+        except ValueError:
+            return None
 
     if fpath.suffix == ".py":
+        # Folders an absolute import may start from: the repository, the scanned folder and its
+        # parent, a src/ layout, and the folder of a script next to its helpers.
+        roots: List[str] = []
+        for base in (workspace, scan_root, scan_root.parent, workspace / "src", fpath.parent):
+            rel = rel_of(base)
+            if rel is not None and rel not in roots:
+                roots.append(rel)
+
+        def add_module(prefixes: Sequence[str], module: str) -> bool:
+            for prefix in prefixes:
+                stem = posixpath.normpath(posixpath.join(prefix, module))
+                for cand in (f"{stem}.py", f"{stem}/__init__.py"):
+                    if cand in known_rel_paths:
+                        deps.add(cand)
+                        return True
+            return False
+
         try:
             tree = ast.parse(src)
-            for node in ast.walk(tree):
-                candidates: List[str] = []
-                if isinstance(node, ast.Import):
-                    candidates.extend(alias.name.replace(".", "/") for alias in node.names)
-                elif isinstance(node, ast.ImportFrom):
-                    mod_path = (node.module or "").replace(".", "/")
-                    sub_names = [alias.name for alias in node.names if alias.name != "*"]
-                    if node.level > 0:
-                        base = rel_parent
-                        for _ in range(node.level - 1):
-                            base = base.parent
-                        rel_base = base / mod_path if mod_path else base
-                        try:
-                            rel_mod = rel_base.resolve().relative_to(workspace).as_posix()
-                            if rel_mod and rel_mod != ".":
-                                candidates.append(rel_mod)
-                            for sub in sub_names:
-                                candidates.append(f"{rel_mod}/{sub}" if rel_mod and rel_mod != "." else sub)
-                        except ValueError:
-                            pass
-                    if mod_path:
-                        candidates.append(mod_path)
-                        for sub in sub_names:
-                            candidates.append(f"{mod_path}/{sub}")
-                for cand in candidates:
-                    if cand in stem_to_rel:
-                        deps.add(stem_to_rel[cand])
-                    elif f"{cand}/__init__" in stem_to_rel:
-                        deps.add(stem_to_rel[f"{cand}/__init__"])
-        except SyntaxError:
-            pass
-    elif fpath.suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
-        for match in re.findall(r"""(?:from|require\()\s*['"](\.[^'"]+)['"]""", src):
-            target = (rel_parent / match).resolve()
-            try:
-                rel_no_ext = target.relative_to(workspace).with_suffix("").as_posix()
-            except ValueError:
+        except (SyntaxError, ValueError, RecursionError):
+            return deps
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    add_module(roots, alias.name.replace(".", "/"))
+            elif isinstance(node, ast.ImportFrom):
+                mod_path = (node.module or "").replace(".", "/")
+                prefixes = roots
+                if node.level > 0:
+                    base = fpath.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    rel = rel_of(base)
+                    if rel is None:
+                        continue
+                    prefixes = [rel]
+                add_module(prefixes, mod_path or ".")
+                for alias in node.names:
+                    if alias.name != "*":
+                        add_module(prefixes, posixpath.join(mod_path, alias.name))
+    elif fpath.suffix in _JS_EXTENSIONS:
+        for match in _JS_IMPORT_RE.findall(src):
+            rel = rel_of(fpath.parent / match)
+            if rel is None:
                 continue
-            if rel_no_ext in stem_to_rel:
-                deps.add(stem_to_rel[rel_no_ext])
-            elif f"{rel_no_ext}/index" in stem_to_rel:
-                deps.add(stem_to_rel[f"{rel_no_ext}/index"])
+            stems = [rel]
+            if PurePosixPath(rel).suffix in _JS_EXTENSIONS:  # "./x.js" may mean x.ts
+                stems.append(str(PurePosixPath(rel).with_suffix("")))
+            options = [rel] + [f"{stem}{tail}{ext}" for stem in stems for tail in ("", "/index") for ext in _JS_EXTENSIONS]
+            hit = next((o for o in options if o in known_rel_paths), None)
+            if hit:
+                deps.add(hit)
 
-    own_rel = fpath.relative_to(workspace).as_posix()
     deps.discard(own_rel)
     return deps
+
+
+def _dependency_components(graph: Dict[str, Set[str]]) -> List[List[str]]:
+    """Strongly connected components, dependencies first (Tarjan, without recursion).
+    A component with more than one file is an import cycle."""
+    index: Dict[str, int] = {}
+    low: Dict[str, int] = {}
+    stack: List[str] = []
+    on_stack: Set[str] = set()
+    out: List[List[str]] = []
+    for start in sorted(graph):
+        if start in index:
+            continue
+        work = [(start, iter(sorted(graph[start])))]
+        index[start] = low[start] = len(index)
+        stack.append(start)
+        on_stack.add(start)
+        while work:
+            node, children = work[-1]
+            child = next(children, None)
+            if child is None:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[node])
+                if low[node] == index[node]:
+                    comp: List[str] = []
+                    while True:
+                        top = stack.pop()
+                        on_stack.discard(top)
+                        comp.append(top)
+                        if top == node:
+                            break
+                    out.append(sorted(comp))
+            elif child not in index:
+                index[child] = low[child] = len(index)
+                stack.append(child)
+                on_stack.add(child)
+                work.append((child, iter(sorted(graph[child]))))
+            elif child in on_stack:
+                low[node] = min(low[node], index[child])
+    return out
 
 
 def cmd_auto_plan(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1591,14 +1769,18 @@ def cmd_auto_plan(args: argparse.Namespace) -> Dict[str, Any]:
     rel_paths = [fp.relative_to(workspace).as_posix() for fp in discovered_files]
     known_set = set(rel_paths)
     raw_imports: Dict[str, Set[str]] = {
-        rel: _extract_local_imports(workspace / rel, workspace, known_set) for rel in rel_paths
+        rel: _extract_local_imports(workspace / rel, workspace, known_set, scan_root if scan_root.is_dir() else scan_root.parent) for rel in rel_paths
     }
-    rank = {rel: idx for idx, rel in enumerate(sorted(rel_paths, key=lambda r: (len(raw_imports[r]), r)))}
-    rel_to_tid = {rel: f"mod_{idx + 1}" for idx, rel in enumerate(sorted(rel_paths, key=lambda r: rank[r]))}
+    components = _dependency_components(raw_imports)
+    ordered = [rel for comp in components for rel in comp]
+    position = {rel: idx for idx, rel in enumerate(ordered)}
+    rel_to_tid = {rel: f"mod_{idx + 1}" for rel, idx in position.items()}
 
     tasks: List[Dict[str, Any]] = []
-    for rel in sorted(rel_paths, key=lambda r: rank[r]):
-        deps = sorted(rel_to_tid[d] for d in raw_imports[rel] if rank[d] < rank[rel])
+    for rel in ordered:
+        # Only an import inside a cycle can point forward; those edges are dropped and the
+        # cycle is reported instead.
+        deps = [rel_to_tid[d] for d in sorted(raw_imports[rel], key=position.__getitem__) if position[d] < position[rel]]
         tasks.append(
             {
                 "id": rel_to_tid[rel],
@@ -1620,6 +1802,7 @@ def cmd_auto_plan(args: argparse.Namespace) -> Dict[str, Any]:
     )
     plan["discovered_files"] = len(rel_paths)
     plan["import_edges_detected"] = sum(len(v) for v in raw_imports.values())
+    plan["import_cycles"] = [comp for comp in components if len(comp) > 1]
     return plan
 
 
@@ -1638,7 +1821,7 @@ def cmd_gate_check(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"Task ID '{args.task_id}' not found in schedule.json.")
 
     model = args.model or schedule.get("model")
-    context_limit = resolve_context_limit(model, args.limit or schedule.get("context_limit"))
+    context_limit = resolve_context_limit(model, _planned_limit(args.model, args.limit, schedule))
     safe_ceiling = int(context_limit * SAFE_UTILIZATION_RATIO)
 
     if args.used_tokens is not None:
@@ -1672,14 +1855,15 @@ def cmd_gate_check(args: argparse.Namespace) -> Dict[str, Any]:
 
     leases = _load_leases(workspace)["active_leases"]
     agent_id = getattr(args, "agent_id", None)
-    task_files = set(task.get("files_to_read", []))
+    overlapping_paths = _load_truth_verifier_module().overlapping_paths
     for leased_tid, lease in leases.items():
         if agent_id and lease.get("agent_id") == agent_id:
             continue
         if leased_tid == args.task_id:
             reasons.append(f"Task '{args.task_id}' is currently leased by agent '{lease.get('agent_id')}'.")
-        elif task_files & set(lease.get("files", [])):
-            overlap = sorted(task_files & set(lease.get("files", [])))
+            continue
+        overlap = overlapping_paths(workspace, task.get("files_to_read", []), lease.get("files", []))
+        if overlap:
             reasons.append(
                 f"File lock conflict with active lease '{leased_tid}' ({lease.get('agent_id')}): {', '.join(overlap)}."
             )
@@ -1743,7 +1927,7 @@ def cmd_lease(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             if other_tid == args.task_id:
                 raise ValueError(f"Conflict: task '{args.task_id}' is already claimed by '{lease.get('agent_id')}'.")
-            overlap = sorted(set(files) & set(lease.get("files", [])))
+            overlap = _load_truth_verifier_module().overlapping_paths(workspace, files, lease.get("files", []))
             if overlap:
                 raise ValueError(
                     f"File conflict: {', '.join(overlap)} locked by '{lease.get('agent_id')}' (task '{other_tid}')."
@@ -1763,6 +1947,9 @@ def cmd_lease(args: argparse.Namespace) -> Dict[str, Any]:
         return {"action": "claim", "granted": True, "lease": lease_obj}
 
     if action in ("release", "complete"):
+        holder = active.get(args.task_id, {}).get("agent_id")
+        if holder and args.agent_id and holder != args.agent_id.strip():
+            raise ValueError(f"Task '{args.task_id}' is leased by '{holder}', not by '{args.agent_id}'.")
         removed = active.pop(args.task_id, None)
         _save_leases(workspace, leases_doc)
         if action == "complete" and schedule:
@@ -1822,6 +2009,8 @@ def cmd_delegate(args: argparse.Namespace) -> Dict[str, Any]:
         workspace=workspace, query=f"{task.get('title', '')} {role}", limit=2
     )["matches"]
 
+    engine_cmd = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
+    q_task, q_worker, q_ws = shlex.quote(args.task_id), shlex.quote(worker_id), shlex.quote(str(workspace))
     brief_lines = [
         f"# Subagent Delegation Brief: `{args.task_id}`",
         f"- **Role:** `{role}` — {role_guidance}",
@@ -1844,8 +2033,8 @@ def cmd_delegate(args: argparse.Namespace) -> Dict[str, Any]:
         *([f"- {d}" for d in sub["relevant_dead_ends"]] or ["- None."]),
         "",
         "## Completion Protocol",
-        f"1. Edit only scoped files; run tests via `python3 scripts/budget_engine.py exec-task --task-id {args.task_id} --cmd \"<test-cmd>\"`.",
-        f"2. Release lease on completion: `python3 scripts/budget_engine.py lease --action complete --task-id {args.task_id} --agent-id {worker_id}`.",
+        f"1. Edit only scoped files; run tests via `{engine_cmd} exec-task --task-id {q_task} --cmd \"<test-cmd>\" --workspace {q_ws}`.",
+        f"2. Release lease on completion: `{engine_cmd} lease --action complete --task-id {q_task} --agent-id {q_worker} --workspace {q_ws}`.",
     ]
     if skill_matches:
         brief_lines.extend(
@@ -1855,12 +2044,15 @@ def cmd_delegate(args: argparse.Namespace) -> Dict[str, Any]:
     brief_md = "\n".join(brief_lines) + "\n"
     briefs_dir = _state_dir(workspace) / "delegations"
     briefs_dir.mkdir(parents=True, exist_ok=True)
-    brief_path = briefs_dir / f"{args.task_id}_{role}.md"
+    file_id = re.sub(r"[^A-Za-z0-9._-]+", "_", args.task_id).lstrip(".")
+    if file_id != args.task_id:
+        file_id += f"_{zlib.crc32(args.task_id.encode('utf-8')):08x}"
+    brief_path = briefs_dir / f"{file_id}_{role}.md"
     brief_path.write_text(brief_md, encoding="utf-8")
 
     harness = (args.harness or "claude").strip().lower()
     dispatch_cmd = HARNESS_DISPATCH_TEMPLATES.get(harness, HARNESS_DISPATCH_TEMPLATES["claude"]).format(
-        brief_file=str(brief_path)
+        brief_file=shlex.quote(str(brief_path))
     )
 
     return {
@@ -1890,10 +2082,12 @@ def cmd_memory(args: argparse.Namespace) -> Dict[str, Any]:
     if args.action == "add":
         if not args.title or not args.content:
             raise ValueError("--title and --content are required for memory --action add.")
-        mid = args.id.strip() if args.id else f"MEM-{len(memories) + 1:02d}"
+        if args.kind == "all":
+            raise ValueError("--kind all is a filter; use research, fact or risk to add an entry.")
+        mid = args.id.strip() if args.id else _next_id("MEM", memories)
         entry = {
             "id": mid,
-            "kind": args.kind,
+            "kind": args.kind or "research",
             "title": args.title.strip(),
             "content": args.content.strip(),
             "source": (args.source or "").strip(),
@@ -1937,7 +2131,7 @@ def cmd_record_decision(args: argparse.Namespace) -> Dict[str, Any]:
     workspace = Path(args.workspace).expanduser().resolve()
     schedule = _load_schedule(workspace) or _default_schedule(workspace)
     decisions = list(schedule.get("decisions", []))
-    dec_id = args.id.strip() if args.id else f"ADR-{len(decisions) + 1:02d}"
+    dec_id = args.id.strip() if args.id else _next_id("ADR", decisions)
     entry = {
         "id": dec_id,
         "decision": args.decision.strip(),
@@ -2048,6 +2242,7 @@ def compress_tool_output(raw_text: str, max_lines: int = 80) -> Dict[str, Any]:
             "compressed_text": raw_text,
             "original_lines": len(lines),
             "compressed_lines": len(lines),
+            "signal_lines_dropped": 0,
             "original_tokens": raw_tokens,
             "compressed_tokens": raw_tokens,
             "tokens_saved_pct": 0.0,
@@ -2057,29 +2252,32 @@ def compress_tool_output(raw_text: str, max_lines: int = 80) -> Dict[str, Any]:
         r"(error|fail|failed|exception|traceback|assert|warning|conflict|^\+\+\+ |^--- |^@@ |:\d+:)",
         re.IGNORECASE,
     )
-    head = lines[:10]
-    tail = lines[-15:]
-    middle = lines[10:-15]
+    room = max(6, max_lines) - 2  # two marker lines
+    head_n = min(10, room // 4)
+    tail_n = min(15, (room * 2) // 5)
+    head, middle, tail = lines[:head_n], lines[head_n:-tail_n], lines[-tail_n:]
 
     signal_lines: List[str] = []
     seen_norm: Set[str] = set()
-    omitted = 0
-    middle_cap = max(10, max_lines - 28)
-
+    dropped = 0  # distinct error/warning lines that did not fit
     for ln in middle:
-        if signal_re.search(ln):
-            norm = re.sub(r"\d+", "#", ln.strip())
-            if norm not in seen_norm and len(signal_lines) < middle_cap:
-                seen_norm.add(norm)
-                signal_lines.append(ln)
-            else:
-                omitted += 1
+        if not signal_re.search(ln):
+            continue
+        norm = re.sub(r"\d+", "#", ln.strip())
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        if len(signal_lines) < room - head_n - tail_n:
+            signal_lines.append(ln)
         else:
-            omitted += 1
+            dropped += 1
 
+    note = f"kept {len(signal_lines)} distinct error/warning lines"
+    if dropped:
+        note += f"; {dropped} more error/warning lines did not fit, raise --max-lines to see them"
     out_lines = [
         *head,
-        f"... [compressed {omitted} repetitive/passing lines; kept {len(signal_lines)} high-signal lines] ...",
+        f"... [omitted {len(middle) - len(signal_lines)} lines; {note}] ...",
         *signal_lines,
         "... [tail] ...",
         *tail,
@@ -2091,52 +2289,81 @@ def compress_tool_output(raw_text: str, max_lines: int = 80) -> Dict[str, Any]:
         "compressed_text": compressed_text,
         "original_lines": len(lines),
         "compressed_lines": len(out_lines),
+        "signal_lines_dropped": dropped,
         "original_tokens": raw_tokens,
         "compressed_tokens": comp_tokens,
         "tokens_saved_pct": saved_pct,
     }
 
 
+def _run_shell(command: str, cwd: Path, timeout: int) -> Tuple[int, str, bool]:
+    """Run a shell command; returns (exit code, combined output, timed out).
+    On timeout the whole process group is stopped: killing only the shell would leave its
+    children running and this process waiting on their output. Exit code 124 as timeout(1)."""
+    proc = subprocess.Popen(
+        command,
+        cwd=str(cwd),
+        shell=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=os.name != "nt",
+    )
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+    text = out.decode("utf-8", errors="replace")
+    if err:
+        text += "\n" + err.decode("utf-8", errors="replace")
+    if timed_out:
+        return 124, f"{text.rstrip()}\n[stopped: no result after {timeout} s]", True
+    code = proc.returncode
+    return (128 - code if code < 0 else code), text, False
+
+
 def cmd_compress_output(args: argparse.Namespace) -> Dict[str, Any]:
     raw = Path(args.file).expanduser().read_text(encoding="utf-8", errors="replace") if args.file else sys.stdin.read()
-    return compress_tool_output(raw, max_lines=max(25, int(args.max_lines)))
+    return compress_tool_output(raw, max_lines=max(10, int(args.max_lines)))
 
 
 def cmd_exec_task(args: argparse.Namespace) -> Dict[str, Any]:
     """Execute a code/test/build command for a task with auto-compressed output and graph receipt."""
     workspace = Path(args.workspace).expanduser().resolve()
     t0 = time.monotonic()
-    proc = subprocess.run(
-        args.cmd,
-        cwd=str(workspace),
-        shell=True,
-        capture_output=True,
-        text=True,
-        timeout=max(5, int(args.timeout)),
-        check=False,
-    )
+    exit_code, combined, timed_out = _run_shell(args.cmd, workspace, max(5, int(args.timeout)))
     elapsed_sec = round(time.monotonic() - t0, 3)
-    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    comp = compress_tool_output(combined.strip(), max_lines=max(25, int(args.max_lines)))
+    comp = compress_tool_output(combined.strip(), max_lines=max(10, int(args.max_lines)))
 
     receipt = {
         "task_id": args.task_id or "ad-hoc",
         "command": args.cmd,
-        "exit_code": proc.returncode,
-        "passed": proc.returncode == 0,
+        "exit_code": exit_code,
+        "passed": exit_code == 0,
+        "timed_out": timed_out,
         "elapsed_sec": elapsed_sec,
         "tokens_saved_pct": comp["tokens_saved_pct"],
         "recorded_at": utc_now_iso(),
     }
 
-    schedule = _load_schedule(workspace)
-    if schedule is not None:
-        receipts = list(schedule.get("execution_receipts", []))
-        receipts.append(receipt)
-        schedule["execution_receipts"] = receipts[-50:]
-        schedule["updated_at"] = utc_now_iso()
-        _save_schedule(workspace, schedule)
-        _save_context_graph(workspace, build_context_graph(schedule), archive=False)
+    # Locked only now: the command may run for minutes and may call this engine itself.
+    if (_state_dir(workspace) / "schedule.json").is_file():
+        with _state_lock(workspace):
+            schedule = _load_schedule(workspace)
+            if schedule is not None:
+                receipts = list(schedule.get("execution_receipts", []))
+                receipts.append(receipt)
+                schedule["execution_receipts"] = receipts[-50:]
+                schedule["updated_at"] = utc_now_iso()
+                _save_schedule(workspace, schedule)
+                _save_context_graph(workspace, build_context_graph(schedule), archive=False)
 
     return {**receipt, "output": comp["compressed_text"], "original_tokens": comp["original_tokens"], "compressed_tokens": comp["compressed_tokens"]}
 
@@ -2155,11 +2382,12 @@ def capture_git_state(workspace: Path) -> Dict[str, Any]:
                 ["git", *git_args],
                 cwd=str(workspace),
                 capture_output=True,
-                text=True,
-                timeout=10,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
                 check=True,
             )
-            return proc.stdout.strip()
+            return proc.stdout.strip("\n")  # a leading space is part of `git status`
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -2170,8 +2398,32 @@ def capture_git_state(workspace: Path) -> Dict[str, Any]:
         "is_git_repo": True,
         "branch": run_git(["rev-parse", "--abbrev-ref", "HEAD"]) or "DETACHED",
         "head_short": run_git(["rev-parse", "--short", "HEAD"]) or "UNBORN",
-        "status_short": run_git(["status", "--short"]) or "",
+        "status_short": run_git(["status", "--short", "--", ".", ":(exclude).agent_state"]) or "",
     }
+
+
+def _changed_files(workspace: Path) -> List[Path]:
+    """Modified, staged and untracked files (also inside new folders) below the workspace."""
+    def git_bytes(*git_args: str) -> bytes:
+        return subprocess.run(["git", *git_args], cwd=str(workspace), capture_output=True, timeout=60, check=True).stdout
+
+    top = Path(os.fsdecode(git_bytes("rev-parse", "--show-toplevel").rstrip(b"\n")))
+    fields = git_bytes("status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude).agent_state").split(b"\0")
+    found: List[Path] = []
+    i = 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        found.append(top / os.fsdecode(entry[3:]))
+        if entry[:1] in b"RC" or entry[1:2] in b"RC":
+            i += 1  # the next field is the old name
+    return [p for p in found if p.is_file()]
+
+
+# JSON files whose tools accept comments and trailing commas.
+_JSONC_RE = re.compile(r"(?:^|/)(?:[tj]sconfig[^/]*\.json|\.vscode/[^/]+\.json|\.devcontainer/[^/]+\.json|devcontainer\.json)$")
 
 
 def cmd_verify_handoff(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2183,13 +2435,12 @@ def cmd_verify_handoff(args: argparse.Namespace) -> Dict[str, Any]:
     candidate_paths: List[Path] = []
     if args.files:
         for raw in _flatten_files_arg(args.files):
-            candidate_paths.append(_resolve_workspace_path(workspace, raw))
+            fp = _resolve_workspace_path(workspace, raw)
+            if not fp.exists():
+                issues.append(f"File not found: {raw}")
+            candidate_paths.append(fp)
     elif git_state["is_git_repo"] and git_state["status_short"]:
-        for line in git_state["status_short"].splitlines():
-            rel = line[3:].strip().split(" -> ")[-1]
-            p = workspace / rel
-            if p.is_file():
-                candidate_paths.append(p)
+        candidate_paths.extend(_changed_files(workspace))
     else:
         for root, dirs, files in os.walk(workspace):
             dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
@@ -2211,7 +2462,9 @@ def cmd_verify_handoff(args: argparse.Namespace) -> Dict[str, Any]:
                 ast.parse(text, filename=rel)
             except SyntaxError as exc:
                 issues.append(f"Python syntax error in {rel}:{exc.lineno}: {exc.msg}")
-        elif fp.suffix == ".json":
+            except (ValueError, RecursionError) as exc:
+                issues.append(f"Python file cannot be parsed: {rel}: {exc}")
+        elif fp.suffix == ".json" and not _JSONC_RE.search(rel):
             try:
                 json.loads(text)
             except json.JSONDecodeError as exc:
@@ -2219,23 +2472,16 @@ def cmd_verify_handoff(args: argparse.Namespace) -> Dict[str, Any]:
 
     verify_cmd_result: Optional[Dict[str, Any]] = None
     if args.verify_cmd:
-        proc = subprocess.run(
-            args.verify_cmd,
-            cwd=str(workspace),
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        code, output, timed_out = _run_shell(args.verify_cmd, workspace, max(5, int(args.timeout)))
         verify_cmd_result = {
             "command": args.verify_cmd,
-            "exit_code": proc.returncode,
-            "passed": proc.returncode == 0,
-            "output_summary": compress_tool_output(proc.stdout + "\n" + proc.stderr, max_lines=30)["compressed_text"],
+            "exit_code": code,
+            "passed": code == 0,
+            "timed_out": timed_out,
+            "output_summary": compress_tool_output(output, max_lines=30)["compressed_text"],
         }
-        if proc.returncode != 0:
-            issues.append(f"Verification command failed (exit {proc.returncode}): {args.verify_cmd}")
+        if code != 0:
+            issues.append(f"Verification command failed (exit {code}): {args.verify_cmd}")
 
     return {
         "handoff_ready": len(issues) == 0,
@@ -2272,7 +2518,7 @@ def _render_worklog_markdown(
         else (
             "# Context Budget Worklog\n\n"
             "## Session Telemetry\n- **Timestamp (UTC):** {{TIMESTAMP_UTC}}\n- **Model:** `{{MODEL}}`\n"
-            "- **Token Usage:** {{USED_TOKENS}} / {{CONTEXT_LIMIT}} ({{UTILIZATION_PCT}}%)\n"
+            "- **Token Usage:** {{USED_TOKENS}} / {{CONTEXT_LIMIT}} ({{UTILIZATION_PCT}})\n"
             "- **Safe Ceiling (68%):** {{SAFE_CEILING_TOKENS}} tokens\n- **Status:** `{{STATUS}}`\n\n"
             "## Git Anchor\n- **Repository:** {{IS_GIT_REPO}}\n- **Branch:** `{{GIT_BRANCH}}`\n"
             "- **HEAD (short):** `{{GIT_HEAD_SHORT}}`\n```text\n{{GIT_STATUS_SHORT}}\n```\n\n"
@@ -2327,12 +2573,14 @@ def _render_worklog_markdown(
     )
     failed_md = "\n".join(f"- {f}" for f in failed_attempts) if failed_attempts else "- None recorded."
 
+    measured = metrics["status"] != "UNKNOWN"
     replacements = {
         "{{TIMESTAMP_UTC}}": timestamp_utc,
         "{{MODEL}}": model,
-        "{{USED_TOKENS}}": f"{metrics['used_tokens']:,}",
+        "{{ENGINE_PATH}}": shlex.quote(str(Path(__file__).resolve())),
+        "{{USED_TOKENS}}": f"{metrics['used_tokens']:,}" if measured else "not measured",
         "{{CONTEXT_LIMIT}}": f"{metrics['context_limit']:,}",
-        "{{UTILIZATION_PCT}}": f"{metrics['utilization_pct']:.2f}",
+        "{{UTILIZATION_PCT}}": f"{metrics['utilization_pct']:.2f}%" if measured else "n/a",
         "{{SAFE_CEILING_TOKENS}}": f"{metrics['safe_ceiling_tokens']:,}",
         "{{STATUS}}": metrics["status"],
         "{{IS_GIT_REPO}}": "yes" if git_state["is_git_repo"] else "no",
@@ -2349,10 +2597,8 @@ def _render_worklog_markdown(
         "{{FAILED_ATTEMPTS_BULLETS}}": failed_md,
         "{{RESUME_POINTER}}": resume_pointer or "Inspect remaining tasks in .agent_state/context_graph.json.",
     }
-    rendered = template
-    for placeholder, value in replacements.items():
-        rendered = rendered.replace(placeholder, value)
-    return rendered
+    # One pass, so a placeholder that appears in the user's own text is left alone.
+    return re.sub(r"\{\{[A-Z_]+\}\}", lambda m: replacements.get(m.group(0), m.group(0)), template)
 
 
 def cmd_save_worklog(args: argparse.Namespace) -> Dict[str, Any]:
@@ -2421,9 +2667,16 @@ def cmd_save_worklog(args: argparse.Namespace) -> Dict[str, Any]:
             pending_tasks.append(task)
 
     model = args.model or schedule.get("model") or "default"
-    context_limit = resolve_context_limit(model, args.limit or schedule.get("context_limit"))
-    used_tokens = max(0, int(args.used_tokens or 0))
-    metrics = classify_session_status(used_tokens, context_limit)
+    context_limit = resolve_context_limit(model, _planned_limit(args.model, args.limit, schedule))
+    if args.used_tokens is not None:
+        metrics = classify_session_status(max(0, int(args.used_tokens)), context_limit)
+    else:
+        seen = cmd_inspect_session(
+            argparse.Namespace(model=model, limit=context_limit, transcript=None, files=None, extra_tokens=0)
+        )
+        metrics = classify_session_status(seen["used_tokens"], context_limit)
+        if seen["telemetry_mode"] == "none":
+            metrics["status"] = "UNKNOWN"
     git_state = capture_git_state(workspace)
     timestamp_utc = utc_now_iso()
     epoch = int(schedule.get("handoff_epoch", 0)) + 1
@@ -2471,9 +2724,9 @@ def cmd_save_worklog(args: argparse.Namespace) -> Dict[str, Any]:
     archive_dir = sdir / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)
     worklog_path = sdir / "WORKLOG.md"
-    archive_path = archive_dir / f"WORKLOG_{utc_now_compact()}.md"
+    archive_path = _unused_path(archive_dir / f"WORKLOG_{utc_now_compact()}.md")
 
-    worklog_path.write_text(markdown, encoding="utf-8")
+    _write_text_atomic(worklog_path, markdown)
     archive_path.write_text(markdown, encoding="utf-8")
 
     return {
@@ -2619,7 +2872,7 @@ def cmd_status(args: argparse.Namespace) -> Dict[str, Any]:
     session = cmd_inspect_session(
         argparse.Namespace(
             model=args.model or schedule.get("model"),
-            limit=args.limit or schedule.get("context_limit"),
+            limit=_planned_limit(args.model, args.limit, schedule),
             transcript=args.transcript,
             files=None,
             extra_tokens=args.extra_tokens,
@@ -2837,6 +3090,7 @@ def _format_human_output(command: str, data: Dict[str, Any], raw_args: argparse.
         ]
         for f in data.get("findings", [])[:15]:
             lines.append(f"  - [{f['severity']}] {f['cwe']} {f['rule_id']} @ {f['file']}:{f['line']} — {f['remediation']}")
+        lines.extend(f"  WARNING: {w}" for w in data.get("plan_warnings", []))
         if data.get("exported_reports"):
             lines.append(f"  reports: {', '.join(f'{k}={v}' for k, v in data['exported_reports'].items())}")
         return "\n".join(lines)
@@ -2874,7 +3128,17 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
     workspace = Path(args.workspace).expanduser().resolve()
     action = args.action
     report_dir = _resolve_workspace_path(workspace, args.report_dir) if args.report_dir else (_state_dir(workspace) / "reports")
-    formats = [f.strip() for f in (args.formats or "").split(",") if f.strip()]
+    formats = [f.strip().lower() for f in (args.formats or "").split(",") if f.strip()]
+    unknown = sorted(set(formats) - sa.REPORT_FORMATS)
+    if unknown:
+        raise ValueError(f"Unknown report format(s): {', '.join(unknown)}. Choose from: {', '.join(sorted(sa.REPORT_FORMATS))}.")
+    sa.TOOL_VERSION = ENGINE_VERSION
+
+    def gate(found: Sequence[Dict[str, Any]]) -> int:
+        if not args.fail_on:
+            return 0
+        worst = sa.SEVERITY_RANK[args.fail_on]
+        return int(any(sa.SEVERITY_RANK.get(f.get("severity"), 9) <= worst for f in found))
 
     if action == "redact":
         raw = Path(args.file).expanduser().read_text(encoding="utf-8", errors="replace") if args.file else sys.stdin.read()
@@ -2954,7 +3218,7 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
                 "findings": diff_res["new_findings"],
             }
             exported = sa.export_reports(synth, formats, report_dir, prefix="audit_diff")
-        return {"action": "diff", **diff_res, "exported_reports": exported}
+        return {"action": "diff", **diff_res, "exported_reports": exported, "exit_code": gate(diff_res["new_findings"])}
 
     if action == "openapi":
         if not args.spec:
@@ -2962,14 +3226,14 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
         spec_path = _resolve_workspace_path(workspace, args.spec)
         res = sa.audit_openapi_spec(spec_path)
         exported = sa.export_reports(res, formats, report_dir, prefix="openapi_audit") if formats else {}
-        return {"action": "openapi", **res, "exported_reports": exported}
+        return {"action": "openapi", **res, "exported_reports": exported, "exit_code": gate(res["findings"])}
 
     if action == "scan":
         scan_root = _resolve_workspace_path(workspace, args.path or ".")
         if not scan_root.exists():
             raise ValueError(f"Scan path does not exist: {scan_root}")
 
-        scope_doc = _load_json_file(_state_dir(workspace) / "audit_scope.json") or {}
+        scope_doc = _load_json_file(_state_dir(workspace) / "audit_scope.json", strict=True) or {}
         if args.scope_nl:
             parsed = sa.parse_nl_scope(args.scope_nl)
             in_scope = parsed["in_scope"]
@@ -3031,6 +3295,7 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
             graph_path_str = str(gp)
 
         created_tasks_count = 0
+        plan_warnings: List[str] = []
         if args.create_tasks and findings:
             by_file: Dict[str, List[Dict[str, Any]]] = {}
             for f in findings:
@@ -3046,14 +3311,14 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
                 }
                 for idx, (fpath, flist) in enumerate(by_file.items())
             ]
-            _execute_plan(
+            plan_warnings = _execute_plan(
                 raw_tasks=rem_tasks,
                 workspace=workspace,
                 model=args.model,
                 limit=args.limit,
                 used_tokens=0,
                 objective=f"Remediate {len(findings)} security/bug audit finding(s)",
-            )
+            )["warnings"]
             created_tasks_count = len(rem_tasks)
 
         exported = sa.export_reports(scan_res, formats, report_dir, prefix="audit_report") if formats else {}
@@ -3063,7 +3328,9 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
             "retest_new_summary": retest_summary,
             "graph_path": graph_path_str,
             "remediation_tasks_created": created_tasks_count,
+            "plan_warnings": plan_warnings,
             "exported_reports": exported,
+            "exit_code": gate(findings),
         }
 
     raise ValueError(f"Unsupported audit action: {action}")
@@ -3096,10 +3363,10 @@ def cmd_verify(args: argparse.Namespace) -> Dict[str, Any]:
             t = next((x for x in schedule.get("tasks", []) if x.get("id") == args.task_id), None)
             if t:
                 files = list(t.get("files_to_read", []))
-        return tv.verify_shipped(workspace=workspace, claim_id=claim, expected_files=files, max_commits=int(args.max_commits))
+        return tv.verify_shipped(workspace=workspace, claim_id=claim, expected_files=files, max_commits=args.max_commits)
 
     if action == "commit-audit":
-        return tv.audit_commits(workspace=workspace, rev_range=args.range, max_commits=int(args.max_commits), strict=bool(args.strict))
+        return tv.audit_commits(workspace=workspace, rev_range=args.range, max_commits=args.max_commits or 20, strict=bool(args.strict))
 
     if action == "liveness":
         return tv.check_liveness(workspace=workspace, state_dir=_state_dir(workspace), stall_threshold=int(args.stall_threshold))
@@ -3118,6 +3385,8 @@ def cmd_verify(args: argparse.Namespace) -> Dict[str, Any]:
                     files = list(t.get("files_to_read", []))
                 if not deps:
                     deps = list(t.get("dependencies", []))
+        if not files:
+            raise ValueError("verify --action arbitrate needs --files, or a --task-id whose task lists files.")
         leases = _load_leases(workspace)["active_leases"]
         return tv.arbitrate_access(
             workspace=workspace,
@@ -3242,7 +3511,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. memory (research notes + ongoing project facts)
     p_mem = sub.add_parser("memory", help="Organize research findings and persistent project memory inside context_graph.json.")
     p_mem.add_argument("--action", required=True, choices=["add", "query", "list"])
-    p_mem.add_argument("--kind", default="research", choices=["research", "fact", "risk", "all"])
+    p_mem.add_argument("--kind", default=None, choices=["research", "fact", "risk", "all"], help="Default: research for add, every kind for list and query.")
     p_mem.add_argument("--id", default=None)
     p_mem.add_argument("--title", default=None)
     p_mem.add_argument("--content", default=None)
@@ -3292,6 +3561,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify-handoff", help="Pre-handoff AST syntax, JSON, conflict-marker, and optional test gate.")
     p_ver.add_argument("--files", action="append", nargs="+", default=None)
     p_ver.add_argument("--verify-cmd", default=None)
+    p_ver.add_argument("--timeout", type=int, default=120, help="Seconds allowed for --verify-cmd.")
     p_ver.add_argument("--workspace", default=".")
     p_ver.add_argument("--json", action="store_true")
 
@@ -3304,7 +3574,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("--resume-pointer", default=None)
     p_save.add_argument("--model", default=None)
     p_save.add_argument("--limit", type=int, default=None)
-    p_save.add_argument("--used-tokens", type=int, default=0)
+    p_save.add_argument("--used-tokens", type=int, default=None, help="Default: read from the current transcript.")
     p_save.add_argument("--workspace", default=".")
     p_save.add_argument("--json", action="store_true")
 
@@ -3346,6 +3616,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--retest-new", default=None, help="Baseline JSON to filter only new findings during scan.")
     p_aud.add_argument("--formats", default="", help="Comma-separated export formats: json,sarif,html,junit,csv,md")
     p_aud.add_argument("--report-dir", default=None, help="Directory for exported reports (default: .agent_state/reports).")
+    p_aud.add_argument("--fail-on", default=None, choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"], help="Exit 1 if scan, openapi or diff reports a finding of this severity or worse.")
     p_aud.add_argument("--save-graph", action="store_true")
     p_aud.add_argument("--create-tasks", action="store_true")
     p_aud.add_argument("--model", default=None)
@@ -3373,7 +3644,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--task-id", default=None, help="Scheduled task ID.")
     p_vf.add_argument("--files", action="append", nargs="+", default=None)
     p_vf.add_argument("--range", default=None, help="Git revision range e.g. BASE..HEAD for --action commit-audit.")
-    p_vf.add_argument("--max-commits", type=int, default=20)
+    p_vf.add_argument("--max-commits", type=int, default=None, help="Newest commits to look at (default: all for shipped, 20 for commit-audit).")
     p_vf.add_argument("--strict", action="store_true", help="Exit 1 if any audited commit in range is UNBACKED.")
     p_vf.add_argument("--stall-threshold", type=int, default=3, help="Consecutive zero-delta samples before STALLED.")
     p_vf.add_argument("--agent-id", default=None, help="Requesting worker ID for --action arbitrate.")
@@ -3427,8 +3698,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "configure": cmd_configure,
     }
 
+    # Commands that read shared state, decide, and write it back.
+    locked = args.command in {"plan-schedule", "auto-plan", "lease", "delegate", "record-decision", "save-worklog"} or (
+        args.command == "memory" and args.action == "add"
+    ) or (args.command == "audit" and (args.save_graph or args.create_tasks)) or (
+        args.command == "verify" and args.action in ("liveness", "escalate")
+    )
+
     try:
-        result = dispatch[args.command](args)
+        if locked:
+            with _state_lock(Path(args.workspace).expanduser().resolve()):
+                result = dispatch[args.command](args)
+        else:
+            result = dispatch[args.command](args)
     except Exception as exc:
         if getattr(args, "json", False):
             sys.stdout.write(json.dumps({"error": str(exc)}, indent=2) + "\n")
@@ -3441,8 +3723,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         sys.stdout.write(_format_human_output(args.command, result, args) + "\n")
 
-    if args.command == "verify" and isinstance(result, dict) and "exit_code" in result:
-        return int(result["exit_code"])
+    if args.command in ("verify", "exec-task", "audit"):
+        return int(result.get("exit_code", 0))
+    if args.command == "verify-handoff":
+        return 0 if result["handoff_ready"] else 1
+    if args.command == "gate-check":
+        return 0 if result["decision"] == "PROCEED" else 1
     return 0
 
 

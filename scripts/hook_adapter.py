@@ -22,11 +22,19 @@ import budget_engine  # noqa: E402
 
 
 def evaluate_hook_event(payload: Dict[str, Any], model: str | None = None, limit: int | None = None) -> Dict[str, Any]:
+    def number(key: str) -> int:
+        value = payload.get(key)
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
     transcript = payload.get("transcript_path") or payload.get("session_path")
-    extra_tokens = int(payload.get("extra_tokens") or 0)
+    if not isinstance(transcript, str):
+        transcript = None
+    if not isinstance(payload.get("model"), str):
+        payload = {**payload, "model": None}
+    extra_tokens = number("extra_tokens")
     ns = argparse.Namespace(
         model=model or payload.get("model"),
-        limit=limit or payload.get("context_limit"),
+        limit=limit or number("context_limit") or None,
         transcript=transcript,
         files=None,
         extra_tokens=extra_tokens,
@@ -75,7 +83,10 @@ def main() -> int:
     except json.JSONDecodeError:
         payload = {}
 
-    response = evaluate_hook_event(payload, model=args.model, limit=args.limit)
+    try:
+        response = evaluate_hook_event(payload, model=args.model, limit=args.limit)
+    except Exception as exc:  # an advisory hook must never block the tool call it watches
+        response = {"continue": True, "status": "UNKNOWN", "error": str(exc)}
     sys.stdout.write(json.dumps(response) + "\n")
     return 0
 
