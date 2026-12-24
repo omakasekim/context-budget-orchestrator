@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.6.0] - 2026-12-24
 
 ### Changed, please check your scripts
 - Exit codes now carry the verdict: `exec-task` ends with the exit code of the command (124 on timeout), `verify-handoff` with 1 when blocked, `gate-check` with 1 on `HALT_AND_HANDOFF`. All three always returned 0.
