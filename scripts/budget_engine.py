@@ -3366,7 +3366,8 @@ def cmd_verify(args: argparse.Namespace) -> Dict[str, Any]:
         return tv.verify_shipped(workspace=workspace, claim_id=claim, expected_files=files, max_commits=args.max_commits)
 
     if action == "commit-audit":
-        return tv.audit_commits(workspace=workspace, rev_range=args.range, max_commits=args.max_commits or 20, strict=bool(args.strict))
+        newest = args.max_commits or (None if ".." in (args.range or "") else 20)
+        return tv.audit_commits(workspace=workspace, rev_range=args.range, max_commits=newest, strict=bool(args.strict))
 
     if action == "liveness":
         return tv.check_liveness(workspace=workspace, state_dir=_state_dir(workspace), stall_threshold=int(args.stall_threshold))
@@ -3644,7 +3645,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--task-id", default=None, help="Scheduled task ID.")
     p_vf.add_argument("--files", action="append", nargs="+", default=None)
     p_vf.add_argument("--range", default=None, help="Git revision range e.g. BASE..HEAD for --action commit-audit.")
-    p_vf.add_argument("--max-commits", type=int, default=None, help="Newest commits to look at (default: all for shipped, 20 for commit-audit).")
+    p_vf.add_argument("--max-commits", type=int, default=None, help="Newest commits to look at (default: all for shipped and for a BASE..HEAD range, otherwise 20).")
     p_vf.add_argument("--strict", action="store_true", help="Exit 1 if any audited commit in range is UNBACKED.")
     p_vf.add_argument("--stall-threshold", type=int, default=3, help="Consecutive zero-delta samples before STALLED.")
     p_vf.add_argument("--agent-id", default=None, help="Requesting worker ID for --action arbitrate.")

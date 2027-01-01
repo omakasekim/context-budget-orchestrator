@@ -99,7 +99,7 @@ def verify_shipped(
     """
     Verify a claimed task/feature against real git ancestry and non-empty file witnesses.
     Expected files must be non-empty on disk and part of HEAD. The newest matching commit
-    counts, so work that was reverted later is NOT_SHIPPED. max_commits=None reads all history.
+    that changed something counts, so work that was reverted later is NOT_SHIPPED. max_commits=None reads all history.
     Never trusts agent self-reports; returns verdict SHIPPED (exit 0) or NOT_SHIPPED (exit 1).
     """
     claim = claim_id.strip()
@@ -142,7 +142,7 @@ def verify_shipped(
             continue
         full_sha, short_sha, subject = parts[0], parts[1], parts[2]
         if claim_re.search(subject):
-            # Verify the matched commit actually changed real lines (not an empty commit)
+            # A commit that changed nothing proves nothing; the work may be in an older match.
             rc_stat, numstat, _ = _run_git(workspace, ["show", "--numstat", "--pretty=format:", full_sha])
             added = 0
             touched: List[str] = []
@@ -153,14 +153,17 @@ def verify_shipped(
                         if cols[0].isdigit():
                             added += int(cols[0])
                         touched.append(cols[2])
-            matched_commit = {
+            candidate = {
                 "sha": full_sha,
                 "short_sha": short_sha,
                 "subject": subject,
                 "files_touched": touched,
                 "lines_added": added,
             }
-            break
+            if touched:
+                matched_commit = candidate
+                break
+            matched_commit = matched_commit or candidate
 
     # Check expected file witnesses on disk (must exist & be non-empty)
     verified_files: List[str] = []
@@ -252,8 +255,18 @@ ASSERTION_RE = re.compile(r"\bassert|\bexpect\s*\(|\.(?:raises|warns|fail)\s*\(|
 DOC_ONLY_RE = re.compile(r"\.(?:md|txt|rst|adoc)$", re.IGNORECASE)
 
 
-def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits: int = 10, strict: bool = False) -> Dict[str, Any]:
-    """Audit commit messages against actual diffs to catch hollow tests, deleted assertions, or unbacked claims."""
+def _diff_path(header: str, prefix: str) -> str:
+    """The path in a `--- a/x` or `+++ b/x` line, "" for /dev/null. Git quotes unusual names
+    and ends names that contain spaces with a tab."""
+    name = header[4:].rstrip("\t\r")
+    if name.startswith('"') and name.endswith('"'):
+        name = re.sub(r"\\(.)", r"\1", name[1:-1])
+    return name[len(prefix):] if name.startswith(prefix) else ""
+
+
+def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits: Optional[int] = 10, strict: bool = False) -> Dict[str, Any]:
+    """Audit commit messages against actual diffs to catch hollow tests, deleted assertions, or unbacked claims.
+    max_commits=None reads the whole range."""
     if not _is_git_repo(workspace):
         return {
             "action": "commit-audit",
@@ -267,7 +280,7 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
         return {"action": "commit-audit", "exit_code": 1, "error": f"Not a revision range: {rev_range}", "commits_audited": 0, "results": []}
 
     # Merge commits carry no diff of their own; the commits they bring in are audited.
-    git_args = ["log", "--no-merges", f"-n{max_commits}", "--pretty=format:%H%x1f%h%x1f%s"]
+    git_args = ["log", "--no-merges", *([f"-n{max_commits}"] if max_commits else []), "--pretty=format:%H%x1f%h%x1f%s"]
     if rev_range:
         git_args.append(rev_range)
     rc, log_out, err = _run_git(workspace, git_args)
@@ -283,8 +296,8 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
         if len(parts) < 3:
             continue
         full_sha, short_sha, subject = parts[0], parts[1], parts[2]
-        rc_files, files_out, err_files = _run_git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", full_sha])
-        files = [f.strip() for f in files_out.splitlines() if f.strip()]
+        rc_files, files_out, err_files = _run_git(workspace, ["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "--root", full_sha])
+        files = [f for f in files_out.split("\0") if f]
         rc_diff, diff_out, err_diff = _run_git(workspace, ["show", "--unified=0", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--pretty=format:", full_sha])
 
         if rc_files != 0 or rc_diff != 0:
@@ -296,12 +309,17 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
         added_asserts = 0
         added_test_defs = 0
         current_file = ""
+        in_header = True
 
-        for dline in diff_out.splitlines():
-            if dline.startswith("+++ b/"):
-                current_file = dline[6:].strip()
-                continue
-            if dline.startswith("+") and not dline.startswith("+++"):
+        for dline in diff_out.split("\n"):
+            if dline.startswith(("diff --git ", "@@ ")):
+                in_header = dline.startswith("diff")
+            elif in_header:
+                if dline.startswith("--- "):
+                    current_file = _diff_path(dline, "a/")
+                elif dline.startswith("+++ "):  # a deleted file keeps its old name
+                    current_file = _diff_path(dline, "b/") or current_file
+            elif dline.startswith("+"):
                 added_lines += 1
                 in_test_file = bool(TEST_FILE_RE.search(current_file))
                 if in_test_file and ASSERTION_RE.search(dline):
@@ -311,7 +329,7 @@ def audit_commits(workspace: Path, rev_range: Optional[str] = None, max_commits:
                 for pat, code, desc in HOLLOW_TEST_PATTERNS:
                     if (in_test_file or (code == "FAILURE_SWALLOWED" and SHELL_FILE_RE.search(current_file))) and pat.search(dline):
                         flags.append({"code": code, "detail": f"{desc} in {current_file}"})
-            elif dline.startswith("-") and not dline.startswith("---"):
+            elif dline.startswith("-"):
                 if TEST_FILE_RE.search(current_file) and ASSERTION_RE.search(dline):
                     removed_asserts += 1
 
@@ -403,7 +421,7 @@ def check_liveness(workspace: Path, state_dir: Path, stall_threshold: int = 3) -
         try:
             loaded = json.loads(journal_path.read_text(encoding="utf-8"))
             if isinstance(loaded, list):
-                journal = loaded
+                journal = [e for e in loaded if isinstance(e, dict) and "fingerprint" in e]
         except (OSError, json.JSONDecodeError):
             journal = []
 

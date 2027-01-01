@@ -10,9 +10,9 @@ python3 scripts/budget_engine.py verify --action shipped --claim "AUTH-1" --file
 ```
 
 ## 2. Audit Commits for Hollow Tests & Unbacked Claims (`verify --action commit-audit`)
-Audits commits (`--range BASE..HEAD`) against their own diffs to flag:
+Audits every commit of `--range BASE..HEAD` (without a range the newest 20; `--max-commits` sets another limit) against their own diffs to flag:
 - Trivial `assert True` / `expect(true).toBe(true)` placeholders
-- Assertionless test functions or deleted assertions without replacements
+- Assertionless test functions or deleted assertions without replacements, also when the whole test file is deleted
 - Newly added `@pytest.mark.skip`, `test.skip()`, or `|| true` failure swallowing
 - `|| true` is also flagged in shell scripts, YAML, Makefiles and Dockerfiles. Merge commits are skipped; their own commits are audited.
 - Commits claiming `"add tests"` or `"fix"` that only edited docs or never touched test files

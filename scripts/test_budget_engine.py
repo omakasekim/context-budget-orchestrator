@@ -1042,6 +1042,51 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse((self.workspace / "owned").exists())
 
+    def test_49_shipped_looks_past_an_empty_commit(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("AUTH-1: add login", auth_DOT_py="x = 1\n")
+        self._git("commit", "--allow-empty", "-m", "AUTH-1: run CI again")
+        self._git("commit", "--allow-empty", "-m", "AUTH-2: done")
+        shipped = ("verify", "--action", "shipped", "--claim")
+        rc, data = self._ws(*shipped, "AUTH-1")
+        self.assertEqual((rc, data["witness_commit"]["subject"]), (0, "AUTH-1: add login"))
+        rc, data = self._ws(*shipped, "AUTH-2")
+        self.assertEqual((rc, data["reason"]), (1, "EMPTY_COMMIT_NO_DIFF"))
+
+    def test_50_commit_audit_reads_the_whole_range(self) -> None:
+        self._git("init", "-b", "main")
+        self._commit("init", a_DOT_py="x = 0\n")
+        self._commit("login", tests__test_login_DOT_py="def test_login():\n    assert True\n")
+        for i in range(21):
+            self._commit(f"step {i}", a_DOT_py=f"x = {i + 1}\n")
+        audit = ("verify", "--action", "commit-audit", "--strict")
+        rc, data = self._ws(*audit, "--range", "HEAD~22..HEAD")
+        self.assertEqual((rc, data["commits_audited"], data["unbacked_count"]), (1, 22, 1))
+        rc, data = self._ws(*audit, "--range", "HEAD~22..HEAD", "--max-commits", "3")
+        self.assertEqual((rc, data["commits_audited"]), (0, 3))
+        rc, data = self._ws(*audit)
+        self.assertEqual((rc, data["commits_audited"]), (0, 20))
+
+    def test_51_commit_audit_credits_lines_to_the_right_file(self) -> None:
+        def codes() -> set:
+            _, data = self._ws("verify", "--action", "commit-audit", "--max-commits", "1")
+            return {f["code"] for f in data["results"][0]["flags"]}
+
+        body = "def test_sum():\n    assert add(1, 1) == 2\n"
+        self._git("init", "-b", "main")
+        self._commit("init", tests__test_sum_DOT_py=body, zz_DOT_py="assert ready\n")
+        (self.workspace / "tests" / "test_sum.py").unlink()
+        self._commit("clean up")
+        self.assertEqual(codes(), {"ASSERTIONS_DELETED"})
+        self._commit("two", tests__test_sum_DOT_py=body)
+        (self.workspace / "zz.py").unlink()
+        self._commit("drop zz", tests__test_sum_DOT_py=body + "\n# sums\n")
+        self.assertEqual(codes(), set(), "an assertion outside the tests is not a test")
+        hollow = self.workspace / "tests" / 'say "hi".py'
+        hollow.write_text("def test_hi():\n    assert True\n", encoding="utf-8")
+        self._commit("greeting")
+        self.assertEqual(codes(), {"HOLLOW_ASSERT_TRUE"})
+
     def test_37_liveness_sees_untracked_staged_and_non_git_work(self) -> None:
         live = ("verify", "--action", "liveness", "--stall-threshold", "2")
         note = self.workspace / "note.txt"
@@ -1058,6 +1103,9 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
             self._git("add", "note.txt")
             self.assertEqual(self._ws(*live)[0], 0, "staged " + text)
         self.assertEqual(self._ws(*live)[0], 1)
+        (self.workspace / ".agent_state" / "liveness_journal.json").write_text("[1]", encoding="utf-8")
+        rc, data = self._ws(*live)
+        self.assertEqual((rc, data.get("verdict")), (0, "MOVING"), "a damaged journal is not a stall")
 
     def _scan(self, name: str, text: str) -> set:
         path = self.workspace / name
