@@ -1132,6 +1132,34 @@ class FlagshipV3OrchestratorTests(unittest.TestCase):
         self.assertEqual(data["total_findings"], 1)
         self.assertNotIn("ghp_", json.dumps(data["findings"]))
 
+    def test_52_redact_headers_written_as_json_or_code(self) -> None:
+        raw = (
+            '{"Authorization": "Bearer aaa111", "Cookie": "sid=bbb222; t=1", "page": 7}\n'
+            "headers['Authorization'] = 'Bearer ccc333'\n"
+            "curl -H 'Cookie: sid=ddd444' -H 'Authorization: Bearer eee555' https://x.test\n"
+            "Cookie: sid=fff666; theme=\"dark\"; u=ggg777\n"
+        )
+        _, data = self._ws("audit", "--action", "redact", stdin_text=raw)
+        for secret in ("aaa111", "bbb222", "ccc333", "ddd444", "eee555", "fff666", "ggg777"):
+            self.assertNotIn(secret, data["redacted_text"])
+        self.assertIn('"page": 7}', data["redacted_text"])
+
+    def test_53_diff_refuses_a_file_that_is_not_a_scan(self) -> None:
+        (self.workspace / "base.json").write_text('{"findings": []}', encoding="utf-8")
+        (self.workspace / "failed.json").write_text('{"error": "Scan path does not exist"}', encoding="utf-8")
+        base, failed = str(self.workspace / "base.json"), str(self.workspace / "failed.json")
+        rc, data = self._ws("audit", "--action", "diff", "--baseline", base, "--current", failed, "--fail-on", "LOW")
+        self.assertEqual(rc, 1)
+        self.assertIn("failed.json", data["error"])
+        rc, data = self._ws("audit", "--action", "scan", "--retest-new", failed)
+        self.assertEqual(rc, 1)
+        self.assertIn("failed.json", data["error"])
+
+    def test_54_line_numbers_match_the_editor(self) -> None:
+        (self.workspace / "ff.py").write_text("a = 1\n\x0cb = '\u2028'\nc = eval(a)\n", encoding="utf-8")
+        _, data = self._ws("audit", "--action", "scan")
+        self.assertEqual([f["line"] for f in data["findings"]], [3])
+
     def test_40_compliance_mapping_follows_owasp_and_does_not_guess(self) -> None:
         import security_audit as sa
 

@@ -3203,9 +3203,7 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
     if action == "diff":
         if not args.baseline or not args.current:
             raise ValueError("audit --action diff requires both --baseline and --current JSON files.")
-        base_doc = json.loads(Path(args.baseline).expanduser().read_text(encoding="utf-8"))
-        curr_doc = json.loads(Path(args.current).expanduser().read_text(encoding="utf-8"))
-        diff_res = sa.diff_scans(base_doc.get("findings", []), curr_doc.get("findings", []))
+        diff_res = sa.diff_scans(sa.load_findings(args.baseline), sa.load_findings(args.current))
         exported: Dict[str, str] = {}
         if formats:
             synth = {
@@ -3254,8 +3252,7 @@ def cmd_audit(args: argparse.Namespace) -> Dict[str, Any]:
         # Optional --retest-new baseline filter (keeps ONLY newly introduced findings)
         retest_summary: Optional[Dict[str, Any]] = None
         if args.retest_new:
-            base_doc = json.loads(Path(args.retest_new).expanduser().read_text(encoding="utf-8"))
-            d = sa.diff_scans(base_doc.get("findings", []), scan_res["findings"])
+            d = sa.diff_scans(sa.load_findings(args.retest_new), scan_res["findings"])
             retest_summary = {
                 "baseline_count": d["baseline_count"],
                 "fixed_count": d["fixed_count"],

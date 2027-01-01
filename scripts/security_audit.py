@@ -162,7 +162,9 @@ REDACT_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
-    (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"']+"), r"\1[REDACTED_TOKEN]"),
+    # As a header line, in JSON (also inside a JSON string) and in code: headers['Authorization'] = 'Bearer ...'
+    (re.compile(r"""(?i)(Authorization[\\"'\]]*\s*[:=]\s*[\\"']*Bearer\s+)[^\s"'\\]+"""), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"""(?i)(Cookie\\?["']\]?\s*[:=]\s*\[?\s*(\\?["']))(?:(?!\2)(?:\\.|.))+"""), r"\1[REDACTED_COOKIE]"),
     (re.compile(r"(?i)(Cookie\s*:\s*)[^\r\n]+"), r"\1[REDACTED_COOKIE]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
 ]
@@ -354,7 +356,8 @@ def scan_workspace(
 
         files_scanned += 1
         try:
-            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            # Not splitlines(): it also breaks at form feeds and U+2028, and the numbers would be off.
+            lines = fp.read_text(encoding="utf-8", errors="replace").split("\n")
         except OSError:
             continue
 
@@ -538,6 +541,15 @@ def audit_openapi_spec(spec_path: Path) -> Dict[str, Any]:
         "compliance_summary": summarize_compliance(findings),
         "findings": findings,
     }
+
+
+def load_findings(path: str) -> List[Dict[str, Any]]:
+    """The findings of a saved scan. The output of a failed scan has none, which must not read as "clean"."""
+    doc = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    findings = doc.get("findings") if isinstance(doc, dict) else None
+    if not isinstance(findings, list):
+        raise ValueError(f"{path} is not a scan result: it has no list of findings.")
+    return findings
 
 
 def diff_scans(baseline_findings: Sequence[Dict[str, Any]], current_findings: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
