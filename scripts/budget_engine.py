@@ -36,7 +36,7 @@ try:
 except ImportError:
     tiktoken = None  # type: ignore
 
-ENGINE_VERSION = "3.6.0"
+ENGINE_VERSION = "3.6.1"
 DEFAULT_CONTEXT_LIMIT = 200_000
 SAFE_UTILIZATION_RATIO = 0.68
 YELLOW_UTILIZATION_PCT = 55.0

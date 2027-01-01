@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## [3.6.1] - 2027-01-02
+
+### Changed, please check your scripts
+- Two checks that passed by mistake can now fail in CI: `verify commit-audit --range ... --strict` reads every commit of the range instead of the newest 20, and `audit --fail-on` with a file that is not a scan is an error.
 
 ### Fixed: wrong results
 - `verify shipped` answered `NOT_SHIPPED` when a later commit with the same id changed no file, for example `git commit --allow-empty -m "AUTH-1: run CI again"`. The newest matching commit that changed something now counts.
