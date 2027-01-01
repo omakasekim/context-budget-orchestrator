@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: wrong results
+- `verify shipped` answered `NOT_SHIPPED` when a later commit with the same id changed no file, for example `git commit --allow-empty -m "AUTH-1: run CI again"`. The newest matching commit that changed something now counts.
+- `verify commit-audit --range BASE..HEAD` silently read the newest 20 commits only, so `--strict` passed a longer branch with a hollow test at its start. It now reads the whole range unless `--max-commits` is given.
+- `verify commit-audit` did not notice the assertions of a deleted test file, counted the lines of a deleted file toward the file before it in the diff, and missed hollow tests in files with quotes or backslashes in their names.
+- `audit --action diff` and `--retest-new` took any JSON file for a scan. The output of a failed scan (`{"error": ...}`) as `--current` ended with "no new findings" and exit code 0 even with `--fail-on`. It is an error now.
+- Audit line numbers were too high after a form feed, U+2028 or another character that Python counts as a line break and editors do not.
+- `verify liveness` failed on every call once `liveness_journal.json` held an entry of the wrong kind.
+
+### Fixed: safety
+- `audit --action redact`, findings and triage reports showed the token of an `Authorization: Bearer` header and the value of a `Cookie` header when they were written as JSON or code (`"Authorization": "Bearer ..."`, `headers['Cookie'] = '...'`). A finding on such a line gets a new fingerprint and shows up as new once against an older baseline.
+
+### Tests
+- 6 new tests, all failing on 3.6.0.
+
 ## [3.6.0] - 2026-12-24
 
 ### Changed, please check your scripts
